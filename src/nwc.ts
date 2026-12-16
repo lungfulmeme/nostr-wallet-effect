@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Schema, Stream } from "effect";
 import * as Crypto from "./codec.js";
 import {
   CryptoError,
@@ -16,7 +16,10 @@ import {
   GetInfoResultSchema,
   ListTransactionsResultSchema,
   NwcInfoSchema,
+  NwcNotificationSchema,
   NwcResponseSchema,
+  PayInvoiceResultSchema,
+  PaymentRecordSchema,
   TransactionSchema,
   type EventDraft,
   type GetBalanceResult,
@@ -25,7 +28,11 @@ import {
   type NostrEvent,
   type NwcEncryption,
   type NwcInfo,
+  type NwcNotification,
+  type PayInvoiceResult,
+  type PaymentRecord,
   type Transaction,
+  type TlvRecord,
 } from "./schema.js";
 
 export type NwcRequestOptions = {
@@ -40,11 +47,36 @@ export type NwcRequestError =
   | WalletError
   | ResponseDecodeError;
 
-export type HodlInvoiceDetails = {
-  readonly paymentHash?: string;
-  readonly expiry?: number;
+export type HoldInvoiceDetails = {
+  readonly paymentHash: string;
   readonly description?: string;
+  readonly descriptionHash?: string;
+  /** @deprecated use descriptionHash */
   readonly descHash?: string;
+  readonly expiry?: number;
+  readonly minCltvExpiryDelta?: number;
+  readonly metadata?: Record<string, unknown>;
+};
+
+export type HodlInvoiceDetails = HoldInvoiceDetails;
+
+export type PayKeysendDetails = {
+  readonly preimage?: string;
+  readonly tlvRecords?: ReadonlyArray<TlvRecord>;
+  readonly metadata?: Record<string, unknown>;
+};
+
+export type LookupPaymentParams =
+  | { readonly transactionId: string }
+  | { readonly paymentHash: string; readonly invoice?: string }
+  | { readonly invoice: string; readonly paymentHash?: string }
+  | { readonly paymentType: string; readonly lookup: Record<string, unknown> };
+
+export type WalletCapabilities = {
+  readonly encryption: NwcEncryption;
+  readonly methods: ReadonlyArray<string>;
+  readonly extensions: ReadonlyArray<string>;
+  readonly notifications: ReadonlyArray<string>;
 };
 
 export type ListTransactionsParams = {
@@ -127,12 +159,22 @@ export const parseNwcString = Effect.fn("Nwc.parsePairingString")(function* (
   );
 });
 
-export const encryptionFromInfoEvent = (event: NostrEvent): NwcEncryption => {
-  const schemes = event.tags
-    .filter((tag) => tag[0] === "encryption")
+const tagWords = (event: NostrEvent, tagName: string): ReadonlyArray<string> =>
+  event.tags
+    .filter((tag) => tag[0] === tagName)
     .flatMap((tag) => (tag[1] ?? "").split(/\s+/).filter((value) => value.length > 0));
+
+export const encryptionFromInfoEvent = (event: NostrEvent): NwcEncryption => {
+  const schemes = tagWords(event, "encryption");
   return schemes.includes("nip44_v2") ? "nip44_v2" : "nip04";
 };
+
+export const capabilitiesFromInfoEvent = (event: NostrEvent): WalletCapabilities => ({
+  encryption: encryptionFromInfoEvent(event),
+  methods: event.content.split(/\s+/).filter((value) => value.length > 0),
+  extensions: tagWords(event, "extensions"),
+  notifications: tagWords(event, "notifications"),
+});
 
 export const getWalletInfoEvent = Effect.fn("Nwc.getWalletInfoEvent")(function* (
   info: NwcInfo,
@@ -255,6 +297,76 @@ const verifyResponseEvent = (
     yield* Crypto.verifyEvent(responseEvent);
   });
 
+const notificationKind = (encryption: NwcEncryption): 23196 | 23197 =>
+  encryption === "nip44_v2" ? 23197 : 23196;
+
+const decodeNotification = (
+  info: NwcInfo,
+  encryption: NwcEncryption,
+  event: NostrEvent,
+): Effect.Effect<NwcNotification, CryptoError | ResponseDecodeError> =>
+  Effect.gen(function* () {
+    const expectedKind = notificationKind(encryption);
+    if (event.kind !== expectedKind) {
+      return yield* new ResponseDecodeError({
+        method: "notification",
+        reason: `Expected a kind ${expectedKind} notification event but got kind ${event.kind}`,
+      });
+    }
+    if (event.pubkey !== info.walletPubkey) {
+      return yield* new ResponseDecodeError({
+        method: "notification",
+        reason: "Notification event was not signed by the paired wallet pubkey",
+      });
+    }
+    if (!hasTagValue(event, "p", info.appPubkey)) {
+      return yield* new ResponseDecodeError({
+        method: "notification",
+        reason: "Notification event does not reference the app pubkey",
+      });
+    }
+    yield* Crypto.verifyEvent(event);
+    const plaintext = yield* decryptContent(encryption, info, event.pubkey, event.content);
+    const parsed = yield* Effect.try({
+      try: () => JSON.parse(plaintext) as unknown,
+      catch: (cause) =>
+        new ResponseDecodeError({
+          method: "notification",
+          reason: errorMessage(cause),
+        }),
+    });
+    return yield* decodeResult(NwcNotificationSchema, "notification", parsed);
+  });
+
+export const notifications = (
+  info: NwcInfo,
+  options: NwcRequestOptions = {},
+): Stream.Stream<NwcNotification, RelayError, Relay> =>
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const encryption = yield* resolveEncryption(info, options);
+      const relay = yield* Relay;
+      const filter = {
+        kinds: [notificationKind(encryption)],
+        authors: [info.walletPubkey],
+        "#p": [info.appPubkey],
+      };
+      return relay.subscribe({ url: info.relay, filter }).pipe(
+        Stream.mapEffect((event) =>
+          decodeNotification(info, encryption, event).pipe(
+            Effect.catchTags({
+              CryptoError: () => Effect.succeed(undefined),
+              ResponseDecodeError: () => Effect.succeed(undefined),
+            }),
+          ),
+        ),
+        Stream.filter(
+          (notification): notification is NwcNotification => notification !== undefined,
+        ),
+      );
+    }),
+  );
+
 const requestRaw = Effect.fn("Nwc.request")(function* (
   info: NwcInfo,
   method: string,
@@ -334,45 +446,54 @@ export const makeInvoice = Effect.fn("Nwc.makeInvoice")(function* (
   return yield* decodeResult(TransactionSchema, "make_invoice", result);
 });
 
-export const makeHodlInvoice = Effect.fn("Nwc.makeHodlInvoice")(function* (
+export const makeHoldInvoice = Effect.fn("Nwc.makeHoldInvoice")(function* (
   info: NwcInfo,
   amountSats: number,
-  details: HodlInvoiceDetails = {},
+  details: HoldInvoiceDetails,
   options: NwcRequestOptions = {},
 ): Effect.fn.Return<Transaction, NwcRequestError, Relay> {
+  const descriptionHash = details.descriptionHash ?? details.descHash;
   const params = {
     amount: amountSats * 1000,
-    ...(details.paymentHash === undefined ? {} : { payment_hash: details.paymentHash }),
-    ...(details.expiry === undefined ? {} : { expiry: details.expiry }),
+    payment_hash: details.paymentHash,
     ...(details.description === undefined ? {} : { description: details.description }),
-    ...(details.descHash === undefined ? {} : { desc_hash: details.descHash }),
+    ...(descriptionHash === undefined ? {} : { description_hash: descriptionHash }),
+    ...(details.expiry === undefined ? {} : { expiry: details.expiry }),
+    ...(details.minCltvExpiryDelta === undefined
+      ? {}
+      : { min_cltv_expiry_delta: details.minCltvExpiryDelta }),
+    ...(details.metadata === undefined ? {} : { metadata: details.metadata }),
   };
-  const result = yield* requestRaw(info, "make_hodl_invoice", params, options);
-  return yield* decodeResult(TransactionSchema, "make_hodl_invoice", result);
+  const result = yield* requestRaw(info, "make_hold_invoice", params, options);
+  return yield* decodeResult(TransactionSchema, "make_hold_invoice", result);
 });
 
-export const settleHodlInvoice = Effect.fn("Nwc.settleHodlInvoice")(function* (
+export const settleHoldInvoice = Effect.fn("Nwc.settleHoldInvoice")(function* (
   info: NwcInfo,
   preimage: string,
   options: NwcRequestOptions = {},
 ): Effect.fn.Return<Transaction, NwcRequestError, Relay> {
-  const result = yield* requestRaw(info, "settle_hodl_invoice", { preimage }, options);
-  return yield* decodeResult(TransactionSchema, "settle_hodl_invoice", result);
+  const result = yield* requestRaw(info, "settle_hold_invoice", { preimage }, options);
+  return yield* decodeResult(TransactionSchema, "settle_hold_invoice", result);
 });
 
-export const cancelHodlInvoice = Effect.fn("Nwc.cancelHodlInvoice")(function* (
+export const cancelHoldInvoice = Effect.fn("Nwc.cancelHoldInvoice")(function* (
   info: NwcInfo,
   paymentHash: string,
   options: NwcRequestOptions = {},
 ): Effect.fn.Return<Transaction, NwcRequestError, Relay> {
   const result = yield* requestRaw(
     info,
-    "cancel_hodl_invoice",
+    "cancel_hold_invoice",
     { payment_hash: paymentHash },
     options,
   );
-  return yield* decodeResult(TransactionSchema, "cancel_hodl_invoice", result);
+  return yield* decodeResult(TransactionSchema, "cancel_hold_invoice", result);
 });
+
+export const makeHodlInvoice = makeHoldInvoice;
+export const settleHodlInvoice = settleHoldInvoice;
+export const cancelHodlInvoice = cancelHoldInvoice;
 
 export const checkInvoice = Effect.fn("Nwc.checkInvoice")(function* (
   info: NwcInfo,
@@ -390,6 +511,56 @@ export const didPaymentSucceed = Effect.fn("Nwc.didPaymentSucceed")(function* (
 ): Effect.fn.Return<string | false, NwcRequestError, Relay> {
   const result = yield* checkInvoice(info, invoice, options);
   return result.preimage ?? false;
+});
+
+export const payInvoice = Effect.fn("Nwc.payInvoice")(function* (
+  info: NwcInfo,
+  invoice: string,
+  amountMsats?: number,
+  options: NwcRequestOptions = {},
+): Effect.fn.Return<PayInvoiceResult, NwcRequestError, Relay> {
+  const params = {
+    invoice,
+    ...(amountMsats === undefined ? {} : { amount: amountMsats }),
+  };
+  const result = yield* requestRaw(info, "pay_invoice", params, options);
+  return yield* decodeResult(PayInvoiceResultSchema, "pay_invoice", result);
+});
+
+export const payKeysend = Effect.fn("Nwc.payKeysend")(function* (
+  info: NwcInfo,
+  amountSats: number,
+  pubkey: string,
+  details: PayKeysendDetails = {},
+  options: NwcRequestOptions = {},
+): Effect.fn.Return<PayInvoiceResult, NwcRequestError, Relay> {
+  const params = {
+    amount: amountSats * 1000,
+    pubkey,
+    ...(details.preimage === undefined ? {} : { preimage: details.preimage }),
+    ...(details.tlvRecords === undefined ? {} : { tlv_records: details.tlvRecords }),
+    ...(details.metadata === undefined ? {} : { metadata: details.metadata }),
+  };
+  const result = yield* requestRaw(info, "pay_keysend", params, options);
+  return yield* decodeResult(PayInvoiceResultSchema, "pay_keysend", result);
+});
+
+export const lookupPayment = Effect.fn("Nwc.lookupPayment")(function* (
+  info: NwcInfo,
+  params: LookupPaymentParams,
+  options: NwcRequestOptions = {},
+): Effect.fn.Return<PaymentRecord, NwcRequestError, Relay> {
+  const requestParams =
+    "transactionId" in params
+      ? { transaction_id: params.transactionId }
+      : "paymentType" in params
+        ? { payment_type: params.paymentType, lookup: params.lookup }
+        : {
+            ...(params.paymentHash === undefined ? {} : { payment_hash: params.paymentHash }),
+            ...(params.invoice === undefined ? {} : { invoice: params.invoice }),
+          };
+  const result = yield* requestRaw(info, "lookup_payment", requestParams, options);
+  return yield* decodeResult(PaymentRecordSchema, "lookup_payment", result);
 });
 
 export const tryToPayInvoice = Effect.fn("Nwc.tryToPayInvoice")(function* (

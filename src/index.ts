@@ -8,6 +8,7 @@ export {
   type RelayRequest,
   type RelayService,
   type RelaySocket,
+  type RelaySubscribeRequest,
 } from "./relay.js";
 export * from "./schema.js";
 export * as Session from "./session.js";

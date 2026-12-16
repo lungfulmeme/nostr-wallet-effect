@@ -1,6 +1,6 @@
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { assert, describe, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Stream } from "effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Crypto from "../src/codec.js";
 import { Relay, RelayTimeout, Zap, type NostrEvent, type RelayService } from "../src/index.js";
@@ -11,6 +11,7 @@ const relayLayer = (service: Partial<RelayService>): Layer.Layer<Relay> =>
   Layer.succeed(Relay, {
     exchange: () => Effect.succeed([]),
     publish: () => Effect.void,
+    subscribe: () => Stream.empty,
     ...service,
   });
 

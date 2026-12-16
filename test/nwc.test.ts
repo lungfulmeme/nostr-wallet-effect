@@ -1,6 +1,6 @@
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { assert, describe, it } from "@effect/vitest";
-import { Effect, Layer } from "effect";
+import { Effect, Layer, Stream } from "effect";
 import * as Crypto from "../src/codec.js";
 import {
   Nip44,
@@ -12,6 +12,7 @@ import {
   type NwcInfo,
   type RelayRequest,
   type RelayService,
+  type RelaySubscribeRequest,
 } from "../src/index.js";
 
 const hex = (value: string): Uint8Array => new Uint8Array(Buffer.from(value, "hex"));
@@ -38,6 +39,7 @@ const relayLayer = (service: Partial<RelayService>): Layer.Layer<Relay> =>
   Layer.succeed(Relay, {
     exchange: (request) => Effect.succeed([request.event as NostrEvent]),
     publish: () => Effect.void,
+    subscribe: () => Stream.empty,
     ...service,
   });
 
@@ -103,6 +105,44 @@ const walletInfoEvent = (walletPrivkey: string, walletPubkey: string, encryption
       pubkey: walletPubkey,
     },
     walletPrivkey,
+  );
+
+const walletNotification = (
+  scheme: NwcEncryption,
+  kind: 23196 | 23197,
+  walletPrivkey: string,
+  walletPubkey: string,
+  recipientPubkey: string,
+  payload: unknown,
+) =>
+  Effect.gen(function* () {
+    const content = yield* walletEncrypt(
+      scheme,
+      walletPrivkey,
+      recipientPubkey,
+      JSON.stringify(payload),
+    );
+    return yield* Crypto.signEvent(
+      {
+        kind,
+        content,
+        tags: [["p", recipientPubkey]],
+        created_at: 1700000000,
+        pubkey: walletPubkey,
+      },
+      walletPrivkey,
+    );
+  });
+
+const requestBodyOf = (walletPrivkey: string, event: NostrEvent) =>
+  walletDecrypt(schemeFromEvent(event), walletPrivkey, event.pubkey, event.content).pipe(
+    Effect.map(
+      (plaintext) =>
+        JSON.parse(plaintext) as {
+          readonly method: string;
+          readonly params: Record<string, unknown>;
+        },
+    ),
   );
 
 describe("Nwc", () => {
@@ -660,6 +700,320 @@ describe("Nwc", () => {
       });
       assert.strictEqual(result.transactions.length, 1);
       assert.strictEqual(result.transactions[0]?.amount, 1000);
+    }),
+  );
+
+  it.effect(
+    "capabilitiesFromInfoEvent parses methods, extensions, notifications, and encryption",
+    () =>
+      Effect.gen(function* () {
+        const { info, walletPrivkey } = yield* fixture;
+        const infoEvent = yield* Crypto.signEvent(
+          {
+            kind: 13194,
+            content: "pay_invoice get_balance make_hold_invoice",
+            tags: [
+              ["encryption", "nip44_v2 nip04"],
+              ["extensions", "02 03 08"],
+              ["notifications", "payment_received payment_sent"],
+            ],
+            created_at: 1700000000,
+            pubkey: info.walletPubkey,
+          },
+          walletPrivkey,
+        );
+        assert.deepStrictEqual(Nwc.capabilitiesFromInfoEvent(infoEvent), {
+          encryption: "nip44_v2",
+          methods: ["pay_invoice", "get_balance", "make_hold_invoice"],
+          extensions: ["02", "03", "08"],
+          notifications: ["payment_received", "payment_sent"],
+        });
+      }),
+  );
+
+  it.effect("payInvoice sends pay_invoice and decodes preimage and fees", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      let observedMethod: string | undefined;
+      let observedParams: Record<string, unknown> | undefined;
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            observedMethod = body.method;
+            observedParams = body.params;
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "pay_invoice",
+              result: { preimage: "ab".repeat(32), fees_paid: 12 },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+      const result = yield* Nwc.payInvoice(info, "lnbc1payment", 21_000).pipe(
+        Effect.provide(layer),
+      );
+      assert.strictEqual(observedMethod, "pay_invoice");
+      assert.deepStrictEqual(observedParams, { invoice: "lnbc1payment", amount: 21_000 });
+      assert.deepStrictEqual(result, { preimage: "ab".repeat(32), fees_paid: 12 });
+    }),
+  );
+
+  it.effect("payKeysend sends msats, pubkey, preimage, TLV records, and metadata", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      let observedMethod: string | undefined;
+      let observedParams: Record<string, unknown> | undefined;
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            observedMethod = body.method;
+            observedParams = body.params;
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "pay_keysend",
+              result: { preimage: "cd".repeat(32), fees_paid: 5 },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+      const result = yield* Nwc.payKeysend(info, 15, "03" + "aa".repeat(32), {
+        preimage: "ef".repeat(32),
+        tlvRecords: [{ type: 5482373484, value: "ab" }],
+        metadata: { comment: "boost" },
+      }).pipe(Effect.provide(layer));
+      assert.strictEqual(observedMethod, "pay_keysend");
+      assert.deepStrictEqual(observedParams, {
+        amount: 15_000,
+        pubkey: "03" + "aa".repeat(32),
+        preimage: "ef".repeat(32),
+        tlv_records: [{ type: 5482373484, value: "ab" }],
+        metadata: { comment: "boost" },
+      });
+      assert.deepStrictEqual(result, { preimage: "cd".repeat(32), fees_paid: 5 });
+    }),
+  );
+
+  it.effect("hold invoice methods use the NIP-47 extension 03 method names and params", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      const calls: Array<{ readonly method: string; readonly params: Record<string, unknown> }> =
+        [];
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            calls.push(body);
+            const result =
+              body.method === "make_hold_invoice"
+                ? {
+                    type: "incoming",
+                    state: "pending",
+                    payment_hash: body.params["payment_hash"],
+                    amount: body.params["amount"],
+                  }
+                : {};
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: body.method,
+              result,
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+      const paymentHash = "12".repeat(32);
+      const made = yield* Nwc.makeHoldInvoice(info, 10, {
+        paymentHash,
+        description: "held",
+        descriptionHash: "34".repeat(32),
+        expiry: 600,
+        minCltvExpiryDelta: 144,
+        metadata: { comment: "hold" },
+      }).pipe(Effect.provide(layer));
+      assert.strictEqual(made.payment_hash, paymentHash);
+      yield* Nwc.settleHoldInvoice(info, "56".repeat(32)).pipe(Effect.provide(layer));
+      yield* Nwc.cancelHoldInvoice(info, paymentHash).pipe(Effect.provide(layer));
+      assert.deepStrictEqual(calls, [
+        {
+          method: "make_hold_invoice",
+          params: {
+            amount: 10_000,
+            payment_hash: paymentHash,
+            description: "held",
+            description_hash: "34".repeat(32),
+            expiry: 600,
+            min_cltv_expiry_delta: 144,
+            metadata: { comment: "hold" },
+          },
+        },
+        { method: "settle_hold_invoice", params: { preimage: "56".repeat(32) } },
+        { method: "cancel_hold_invoice", params: { payment_hash: paymentHash } },
+      ]);
+    }),
+  );
+
+  it.effect("lookupPayment supports transaction_id, BOLT11, and extension selectors", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      const seenParams: Array<Record<string, unknown>> = [];
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            assert.strictEqual(body.method, "lookup_payment");
+            seenParams.push(body.params);
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "lookup_payment",
+              result: {
+                transaction_id: "tx-1",
+                type: "outgoing",
+                state: "settled",
+                payment_type: "bolt11",
+                amount: 21_000,
+                created_at: 1700000000,
+                details: {
+                  payment_hash: "ab".repeat(32),
+                  preimage: "cd".repeat(32),
+                },
+              },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+      const byHash = yield* Nwc.lookupPayment(info, { paymentHash: "ab".repeat(32) }).pipe(
+        Effect.provide(layer),
+      );
+      const byId = yield* Nwc.lookupPayment(info, { transactionId: "tx-1" }).pipe(
+        Effect.provide(layer),
+      );
+      yield* Nwc.lookupPayment(info, {
+        paymentType: "bolt11",
+        lookup: { payment_hash: "ab".repeat(32) },
+      }).pipe(Effect.provide(layer));
+      assert.strictEqual(byHash.transaction_id, "tx-1");
+      assert.strictEqual(byId.type, "outgoing");
+      assert.deepStrictEqual(byHash.details, {
+        payment_hash: "ab".repeat(32),
+        preimage: "cd".repeat(32),
+      });
+      assert.deepStrictEqual(seenParams, [
+        { payment_hash: "ab".repeat(32) },
+        { transaction_id: "tx-1" },
+        { payment_type: "bolt11", lookup: { payment_hash: "ab".repeat(32) } },
+      ]);
+    }),
+  );
+
+  it.effect("notifications verifies, decrypts, and skips invalid or mismatched events", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      const payload = {
+        notification_type: "payment_received",
+        notification: {
+          type: "incoming",
+          state: "settled",
+          invoice: "lnbc1notify",
+          payment_hash: "ab".repeat(32),
+          preimage: "cd".repeat(32),
+          amount: 1000,
+        },
+      } as const;
+      const valid = yield* walletNotification(
+        "nip44_v2",
+        23197,
+        walletPrivkey,
+        info.walletPubkey,
+        info.appPubkey,
+        payload,
+      );
+      const attackerPrivkey = "33".repeat(32);
+      const attackerPubkey = yield* Crypto.getPublicKeyHex(attackerPrivkey);
+      const forged = yield* walletNotification(
+        "nip44_v2",
+        23197,
+        attackerPrivkey,
+        attackerPubkey,
+        info.appPubkey,
+        payload,
+      );
+      const wrongKind = yield* walletNotification(
+        "nip44_v2",
+        23196,
+        walletPrivkey,
+        info.walletPubkey,
+        info.appPubkey,
+        payload,
+      );
+      const tampered = { ...valid, content: `${valid.content}AAAA` };
+      let observedSubscribe: RelaySubscribeRequest | undefined;
+      const layer = relayLayer({
+        subscribe: (request) => {
+          observedSubscribe = request;
+          return Stream.fromArray([forged, wrongKind, tampered, valid]);
+        },
+      });
+      const received = yield* Nwc.notifications(info).pipe(
+        Stream.runCollect,
+        Effect.provide(layer),
+      );
+      assert.lengthOf(received, 1);
+      assert.strictEqual(received[0]?.notification_type, "payment_received");
+      assert.strictEqual(received[0]?.notification.invoice, "lnbc1notify");
+      assert.strictEqual(received[0]?.notification.amount, 1000);
+      assert.deepStrictEqual(observedSubscribe, {
+        url: info.relay,
+        filter: {
+          kinds: [23197],
+          authors: [info.walletPubkey],
+          "#p": [info.appPubkey],
+        },
+      });
+    }),
+  );
+
+  it.effect("notifications uses kind 23196 and NIP-04 when NIP-04 is negotiated", () =>
+    Effect.gen(function* () {
+      const { info, walletPrivkey } = yield* fixture;
+      const infoNip04: NwcInfo = { ...info, encryption: "nip04" };
+      const payload = {
+        notification_type: "hold_invoice_accepted",
+        notification: {
+          type: "incoming",
+          state: "accepted",
+          payment_hash: "12".repeat(32),
+          amount: 5000,
+          settle_deadline: 800_000,
+        },
+      };
+      const valid = yield* walletNotification(
+        "nip04",
+        23196,
+        walletPrivkey,
+        info.walletPubkey,
+        info.appPubkey,
+        payload,
+      );
+      let observedKinds: ReadonlyArray<number> | undefined;
+      const layer = relayLayer({
+        subscribe: (request) => {
+          observedKinds = request.filter.kinds;
+          return Stream.fromArray([valid]);
+        },
+      });
+      const received = yield* Nwc.notifications(infoNip04).pipe(
+        Stream.runCollect,
+        Effect.provide(layer),
+      );
+      assert.deepStrictEqual(observedKinds, [23196]);
+      assert.lengthOf(received, 1);
+      assert.strictEqual(received[0]?.notification_type, "hold_invoice_accepted");
+      assert.strictEqual(received[0]?.notification.settle_deadline, 800_000);
     }),
   );
 });

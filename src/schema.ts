@@ -54,9 +54,49 @@ export const TransactionSchema = Schema.Struct({
   created_at: Schema.optional(Schema.Number),
   expires_at: Schema.optional(Schema.Number),
   settled_at: Schema.optional(Schema.Number),
+  settle_deadline: Schema.optional(Schema.Number),
   metadata: Schema.optional(Schema.Unknown),
 });
 export type Transaction = typeof TransactionSchema.Type;
+
+export const TlvRecordSchema = Schema.Struct({
+  type: Schema.Number,
+  value: Schema.String,
+});
+export type TlvRecord = typeof TlvRecordSchema.Type;
+
+export const NwcNotificationSchema = Schema.Struct({
+  notification_type: Schema.String,
+  notification: TransactionSchema,
+});
+export type NwcNotification = typeof NwcNotificationSchema.Type;
+
+export const PaymentRecordStateSchema = Schema.Literals([
+  "pending",
+  "accepted",
+  "settled",
+  "failed",
+  "expired",
+  "canceled",
+]);
+export type PaymentRecordState = typeof PaymentRecordStateSchema.Type;
+
+export const PaymentRecordSchema = Schema.Struct({
+  transaction_id: Schema.String,
+  type: Schema.Literals(["incoming", "outgoing"]),
+  state: Schema.String,
+  payment_type: Schema.String,
+  amount: Schema.Number,
+  fees_paid: Schema.optional(Schema.Number),
+  created_at: Schema.Number,
+  updated_at: Schema.optional(Schema.Number),
+  expires_at: Schema.optional(Schema.Number),
+  settled_at: Schema.optional(Schema.Number),
+  failure_reason: Schema.optional(Schema.String),
+  metadata: Schema.optional(Schema.Unknown),
+  details: Schema.Record(Schema.String, Schema.Unknown),
+});
+export type PaymentRecord = typeof PaymentRecordSchema.Type;
 
 export const GetInfoResultSchema = Schema.Struct({
   alias: Schema.optional(Schema.String),

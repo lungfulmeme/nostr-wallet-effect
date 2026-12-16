@@ -9,6 +9,7 @@ import {
   Queue,
   Schema,
   type Scope,
+  Stream,
   SynchronizedRef,
 } from "effect";
 import { bytesToHex } from "./codec.js";
@@ -23,11 +24,19 @@ export type RelayRequest = {
   readonly operation: string;
 };
 
+export type RelaySubscribeRequest = {
+  readonly url: string;
+  readonly filter: NostrFilter;
+};
+
 export type RelayService = {
   readonly exchange: (
     request: RelayRequest,
   ) => Effect.Effect<ReadonlyArray<NostrEvent>, RelayError | RelayTimeout, never>;
   readonly publish: (url: string, event: SignedEvent) => Effect.Effect<void, RelayError, never>;
+  readonly subscribe: (
+    request: RelaySubscribeRequest,
+  ) => Stream.Stream<NostrEvent, RelayError, never>;
 };
 
 export type RelaySocket = Pick<WebSocket, "addEventListener" | "send" | "close">;
@@ -49,12 +58,22 @@ const randomSubscriptionId = (): string =>
   bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8)));
 
 type PendingExchange = {
+  readonly _tag: "Exchange";
   readonly subId: string;
   readonly filter: NostrFilter;
   readonly deferred: Deferred.Deferred<NostrEvent, RelayError>;
   readonly event: SignedEvent | undefined;
   published: boolean;
 };
+
+type PendingSubscription = {
+  readonly _tag: "Subscription";
+  readonly subId: string;
+  readonly filter: NostrFilter;
+  readonly queue: Queue.Queue<NostrEvent, RelayError>;
+};
+
+type PendingEntry = PendingExchange | PendingSubscription;
 
 type PendingPublish = {
   readonly event: SignedEvent;
@@ -67,6 +86,12 @@ type ConnectionMessage =
       readonly subId: string;
       readonly request: RelayRequest;
       readonly deferred: Deferred.Deferred<NostrEvent, RelayError>;
+    }
+  | {
+      readonly _tag: "Subscribe";
+      readonly subId: string;
+      readonly request: RelaySubscribeRequest;
+      readonly queue: Queue.Queue<NostrEvent, RelayError>;
     }
   | {
       readonly _tag: "Publish";
@@ -97,7 +122,7 @@ const runConnection = (
     let attempt = 0;
     let closing = false;
     let reconnectFiber: Fiber.Fiber<void, never> | undefined;
-    const pending = new Map<string, PendingExchange>();
+    const pending = new Map<string, PendingEntry>();
     const queuedPublishes: Array<PendingPublish> = [];
 
     const cancelReconnect = (): Effect.Effect<void> =>
@@ -188,14 +213,18 @@ const runConnection = (
         return Effect.void;
       });
 
-    const subscribe = (pendingExchange: PendingExchange): Effect.Effect<boolean> =>
+    const startPending = (pendingEntry: PendingEntry): Effect.Effect<boolean> =>
       Effect.gen(function* () {
-        const requested = yield* sendRaw(["REQ", pendingExchange.subId, pendingExchange.filter]);
+        const requested = yield* sendRaw(["REQ", pendingEntry.subId, pendingEntry.filter]);
         if (!requested) return false;
-        if (pendingExchange.event !== undefined && !pendingExchange.published) {
-          const published = yield* sendRaw(["EVENT", pendingExchange.event]);
+        if (
+          pendingEntry._tag === "Exchange" &&
+          pendingEntry.event !== undefined &&
+          !pendingEntry.published
+        ) {
+          const published = yield* sendRaw(["EVENT", pendingEntry.event]);
           if (!published) return false;
-          pendingExchange.published = true;
+          pendingEntry.published = true;
         }
         return true;
       });
@@ -206,8 +235,8 @@ const runConnection = (
         open = true;
         attempt = 0;
         yield* cancelReconnect();
-        for (const pendingExchange of pending.values()) {
-          const ok = yield* subscribe(pendingExchange);
+        for (const pendingEntry of pending.values()) {
+          const ok = yield* startPending(pendingEntry);
           if (!ok) return;
         }
         const waiting = queuedPublishes.splice(0);
@@ -237,18 +266,20 @@ const runConnection = (
         const messageType = parsed[0];
         const subId = parsed[1];
         if (typeof subId !== "string") return;
-        const pendingExchange = pending.get(subId);
-        if (pendingExchange === undefined) return;
+        const pendingEntry = pending.get(subId);
+        if (pendingEntry === undefined) return;
 
         if (messageType === "CLOSED") {
           pending.delete(subId);
-          yield* Deferred.fail(
-            pendingExchange.deferred,
-            new RelayError({
-              relay: url,
-              reason: `Relay closed subscription: ${String(parsed[2] ?? "unknown reason")}`,
-            }),
-          );
+          const error = new RelayError({
+            relay: url,
+            reason: `Relay closed subscription: ${String(parsed[2] ?? "unknown reason")}`,
+          });
+          if (pendingEntry._tag === "Exchange") {
+            yield* Deferred.fail(pendingEntry.deferred, error);
+          } else {
+            yield* Queue.fail(pendingEntry.queue, error);
+          }
           return;
         }
         if (messageType !== "EVENT") return;
@@ -257,20 +288,30 @@ const runConnection = (
         try {
           event = Schema.decodeUnknownSync(NostrEventSchema)(parsed[2]);
         } catch (cause) {
+          if (pendingEntry._tag === "Exchange") {
+            pending.delete(subId);
+            yield* Deferred.fail(
+              pendingEntry.deferred,
+              new RelayError({
+                relay: url,
+                reason: `Relay sent an invalid event: ${errorMessage(cause)}`,
+              }),
+            );
+            yield* sendRaw(["CLOSE", subId]);
+          }
+          return;
+        }
+        if (pendingEntry._tag === "Exchange") {
           pending.delete(subId);
-          yield* Deferred.fail(
-            pendingExchange.deferred,
-            new RelayError({
-              relay: url,
-              reason: `Relay sent an invalid event: ${errorMessage(cause)}`,
-            }),
-          );
+          yield* Deferred.succeed(pendingEntry.deferred, event);
           yield* sendRaw(["CLOSE", subId]);
           return;
         }
-        pending.delete(subId);
-        yield* Deferred.succeed(pendingExchange.deferred, event);
-        yield* sendRaw(["CLOSE", subId]);
+        const offered = Queue.offerUnsafe(pendingEntry.queue, event);
+        if (!offered) {
+          pending.delete(subId);
+          yield* sendRaw(["CLOSE", subId]);
+        }
       });
 
     const handleExchange = (
@@ -280,6 +321,7 @@ const runConnection = (
     ): Effect.Effect<void> =>
       Effect.gen(function* () {
         const pendingExchange: PendingExchange = {
+          _tag: "Exchange",
           subId,
           filter: request.filter,
           deferred,
@@ -291,7 +333,27 @@ const runConnection = (
           yield* connect();
           return;
         }
-        if (open) yield* subscribe(pendingExchange);
+        if (open) yield* startPending(pendingExchange);
+      });
+
+    const handleSubscribe = (
+      subId: string,
+      request: RelaySubscribeRequest,
+      queue: Queue.Queue<NostrEvent, RelayError>,
+    ): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        const pendingSubscription: PendingSubscription = {
+          _tag: "Subscription",
+          subId,
+          filter: request.filter,
+          queue,
+        };
+        pending.set(subId, pendingSubscription);
+        if (socket === undefined) {
+          yield* connect();
+          return;
+        }
+        if (open) yield* startPending(pendingSubscription);
       });
 
     const handlePublish = (
@@ -321,6 +383,10 @@ const runConnection = (
         switch (message._tag) {
           case "Exchange": {
             yield* handleExchange(message.subId, message.request, message.deferred);
+            break;
+          }
+          case "Subscribe": {
+            yield* handleSubscribe(message.subId, message.request, message.queue);
             break;
           }
           case "Publish": {
@@ -374,11 +440,16 @@ const runConnection = (
           // Ignore cleanup failures during shutdown.
         }
       }
-      for (const pendingExchange of pending.values()) {
-        yield* Deferred.fail(
-          pendingExchange.deferred,
-          new RelayError({ relay: url, reason: "Relay connection manager shut down" }),
-        );
+      for (const pendingEntry of pending.values()) {
+        const error = new RelayError({
+          relay: url,
+          reason: "Relay connection manager shut down",
+        });
+        if (pendingEntry._tag === "Exchange") {
+          yield* Deferred.fail(pendingEntry.deferred, error);
+        } else {
+          yield* Queue.fail(pendingEntry.queue, error);
+        }
       }
       pending.clear();
       const waiting = queuedPublishes.splice(0);
@@ -475,7 +546,30 @@ export class Relay extends Context.Service<Relay, RelayService>()("nostr-wallet-
             }
           });
 
-        return Relay.of({ exchange, publish });
+        const subscribe: RelayService["subscribe"] = (request) =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              const queue = yield* Queue.unbounded<NostrEvent, RelayError>();
+              const connectionQueue = yield* getConnection(request.url);
+              const subId = randomSubscriptionId();
+              yield* enqueue(connectionQueue, {
+                _tag: "Subscribe",
+                subId,
+                request,
+                queue,
+              });
+              return Stream.fromQueue(queue).pipe(
+                Stream.ensuring(
+                  enqueue(connectionQueue, {
+                    _tag: "CloseSub",
+                    subId,
+                  }),
+                ),
+              );
+            }),
+          );
+
+        return Relay.of({ exchange, publish, subscribe });
       }),
     );
 

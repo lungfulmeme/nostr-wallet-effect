@@ -7,8 +7,9 @@ This is an Effect port of [supertestnet/nwcjs](https://github.com/supertestnet/n
 ## What changed in the Effect port
 
 - **NIP-44 v2 by default with NIP-47 negotiation.** Connection info events (kind `13194`) are read for the `encryption` tag; `nip44_v2` is preferred and `nip04` is kept as a fallback for legacy wallets. Request events include the negotiated `["encryption", scheme]` tag.
-- **Verified responses before decryption.** Every NWC response must be kind `23195`, be authored by the paired wallet pubkey, carry the matching `e` (request id) and `p` (app pubkey) tags, have a recomputed event id, and pass Schnorr signature verification before any ciphertext is decrypted. The relay filter also constrains `authors` to the wallet.
-- **Persistent relay connections.** `Relay.layer` keeps one WebSocket per relay URL, correlates responses by subscription id, reconnects with exponential backoff, and automatically re-subscribes pending exchanges without ever republishing a request event. Pending exchanges still honor their individual timeouts.
+- **Verified responses before decryption.** Every NWC response must be kind `23195`, be authored by the paired wallet pubkey, carry the matching `e` (request id) and `p` (app pubkey) tags, have a recomputed event id, and pass Schnorr signature verification before any ciphertext is decrypted. The relay filter also constrains `authors` to the wallet. Notification events are verified the same way before decryption.
+- **NWC extensions and notifications.** Supports keysend (`pay_keysend`), hold invoices (`make_hold_invoice` / `settle_hold_invoice` / `cancel_hold_invoice`), payment lookup (`lookup_payment`), transaction history (`list_transactions`), info-event capability discovery, and verified payment notification streams (`payment_received`, `payment_sent`, `hold_invoice_accepted`).
+- **Persistent relay connections.** `Relay.layer` keeps one WebSocket per relay URL, correlates responses and subscriptions by subscription id, reconnects with exponential backoff, and automatically re-subscribes pending exchanges and notification streams without ever republishing a request event. Pending exchanges still honor their individual timeouts.
 - **Effect-native payment sessions.** The `Session` module exposes a schema-tagged payment state machine (`Idle`, `Ready`, `CreatingInvoice`, `AwaitingPayment`, `Settled`, `Expired`, `Canceled`, `Failed`) driven by a `SubscriptionRef` stream, with background invoice polling, an overall payment timeout, and cancellation by fiber interruption.
 - **Lazy, composable effects.** Every operation returns an `Effect` instead of starting work immediately. No method runs its own runtime or hides a `Promise` inside the library.
 - **Typed failures.** Invalid pairing strings, crypto failures, relay failures, timeouts, wallet error responses, and malformed responses are distinct tagged errors in the `E` channel — not `undefined`, `alert()`, or a global `response` array.
@@ -88,6 +89,7 @@ const info = yield * Nwc.connect(pairingString);
 - `Nwc.negotiateEncryption(info, options?)` returns the chosen `NwcEncryption` without modifying `info`.
 - `Nwc.getWalletInfoEvent(info, options?)` returns the raw kind `13194` `NostrEvent` (or `undefined` if the relay returns none), failing with `RelayError` / `RelayTimeout`.
 - `Nwc.encryptionFromInfoEvent(event)` parses the `encryption` tag (space-separated schemes, e.g. `"nip44_v2 nip04"`) into `"nip44_v2" | "nip04"`.
+- `Nwc.capabilitiesFromInfoEvent(event)` returns `{ encryption, methods, extensions, notifications }` parsed from the kind `13194` info event (`content` methods, plus `encryption`, `extensions`, and `notifications` tags).
 
 Every other NWC method resolves encryption the same way: `options.encryption`, then `info.encryption`, otherwise it fetches the info event and negotiates. Each request event carries `["encryption", "nip44_v2" | "nip04"]` and `["p", walletPubkey]`; responses are decrypted with the same scheme. Passing `info` from `Nwc.connect` avoids an extra info-event round trip per request.
 
@@ -95,24 +97,54 @@ Every other NWC method resolves encryption the same way: `options.encryption`, t
 
 All request methods accept an optional last argument `{ timeoutSeconds?: number, encryption?: "nip44_v2" | "nip04" }` (timeout defaults to `3` seconds). The timeout applies to each relay exchange.
 
-| Function                                                     | NWC method            | Result                           |
-| ------------------------------------------------------------ | --------------------- | -------------------------------- |
-| `Nwc.getInfo(info, options?)`                                | `get_info`            | `GetInfoResult`                  |
-| `Nwc.getBalance(info, options?)`                             | `get_balance`         | `{ balance: number }` (msats)    |
-| `Nwc.makeInvoice(info, amountSats, description?, options?)`  | `make_invoice`        | `Transaction`                    |
-| `Nwc.makeHodlInvoice(info, amountSats, details?, options?)`  | `make_hodl_invoice`   | `Transaction`                    |
-| `Nwc.settleHodlInvoice(info, preimage, options?)`            | `settle_hodl_invoice` | `Transaction`                    |
-| `Nwc.cancelHodlInvoice(info, paymentHash, options?)`         | `cancel_hodl_invoice` | `Transaction`                    |
-| `Nwc.checkInvoice(info, invoice, options?)`                  | `lookup_invoice`      | `Transaction`                    |
-| `Nwc.didPaymentSucceed(info, invoice, options?)`             | `lookup_invoice`      | `preimage` or `false`            |
-| `Nwc.tryToPayInvoice(info, invoice, amountMsats?, options?)` | `pay_invoice`         | request event id                 |
-| `Nwc.listTransactions(info, params?, options?)`              | `list_transactions`   | `{ transactions, total_count? }` |
+| Function                                                       | NWC method            | Result                                       |
+| -------------------------------------------------------------- | --------------------- | -------------------------------------------- |
+| `Nwc.getInfo(info, options?)`                                  | `get_info`            | `GetInfoResult`                              |
+| `Nwc.getBalance(info, options?)`                               | `get_balance`         | `{ balance: number }` (msats)                |
+| `Nwc.makeInvoice(info, amountSats, description?, options?)`    | `make_invoice`        | `Transaction`                                |
+| `Nwc.makeHoldInvoice(info, amountSats, details, options?)`     | `make_hold_invoice`   | `Transaction`                                |
+| `Nwc.settleHoldInvoice(info, preimage, options?)`              | `settle_hold_invoice` | `Transaction`                                |
+| `Nwc.cancelHoldInvoice(info, paymentHash, options?)`           | `cancel_hold_invoice` | `Transaction`                                |
+| `Nwc.checkInvoice(info, invoice, options?)`                    | `lookup_invoice`      | `Transaction`                                |
+| `Nwc.didPaymentSucceed(info, invoice, options?)`               | `lookup_invoice`      | `preimage` or `false`                        |
+| `Nwc.payInvoice(info, invoice, amountMsats?, options?)`        | `pay_invoice`         | `{ preimage, fees_paid? }`                   |
+| `Nwc.tryToPayInvoice(info, invoice, amountMsats?, options?)`   | `pay_invoice`         | request event id                             |
+| `Nwc.payKeysend(info, amountSats, pubkey, details?, options?)` | `pay_keysend`         | `{ preimage, fees_paid? }`                   |
+| `Nwc.lookupPayment(info, params, options?)`                    | `lookup_payment`      | `PaymentRecord`                              |
+| `Nwc.listTransactions(info, params?, options?)`                | `list_transactions`   | `{ transactions, total_count? }`             |
+| `Nwc.notifications(info, options?)`                            | stream (23196/23197)  | `Stream<NwcNotification, RelayError, Relay>` |
+
+`makeHodlInvoice`, `settleHodlInvoice`, and `cancelHodlInvoice` remain as aliases of the extension 03 `Hold` names for backwards compatibility.
+
+`payKeysend` accepts `{ preimage?, tlvRecords?, metadata? }` and sends `amount` in msats and `tlv_records` when provided. `lookupPayment` accepts either `{ transactionId }`, a BOLT11 selector `{ paymentHash }` / `{ invoice }` (or both), or the extension selector `{ paymentType, lookup }`.
 
 `tryToPayInvoice` publishes the signed request without waiting for the payment result and returns the request event id. Follow up with `didPaymentSucceed` (or `checkInvoice`) to see whether it settled; it also honors the resolved encryption scheme and includes the `encryption` tag.
 
 Every response is authenticated before decryption. The client checks the event kind, author pubkey, request/app tags, recomputed event id, and signature. A response with invalid metadata fails with `ResponseDecodeError`; a tampered id or invalid signature fails with `CryptoError` whose `operation` is `"verify"`.
 
 `listTransactions` accepts `{ from?, until?, limit?, offset?, unpaid?, type?: "incoming" | "outgoing" }`. Unlike the legacy library, falsy filters such as `offset: 0` and `unpaid: false` are forwarded when you pass them explicitly.
+
+### Notifications
+
+`Nwc.notifications(info, options?)` returns an Effect `Stream` of verified wallet notifications using NWC extension 02:
+
+```ts
+import { Nwc } from "nostr-wallet-effect";
+import { Effect, Stream } from "effect";
+
+const received =
+  yield *
+  Nwc.notifications(info).pipe(
+    Stream.filter((event) => event.notification_type === "payment_received"),
+    Stream.take(1),
+    Stream.runHead,
+  );
+```
+
+- Negotiates encryption (or uses `options.encryption` / `info.encryption`) and subscribes to kind `23197` for `nip44_v2` or kind `23196` for `nip04`, filtered by the wallet author and `#p` app pubkey.
+- Every notification event is checked for kind, wallet author, `p` tag, event id, and Schnorr signature before decryption; decrypted JSON must match `NwcNotificationSchema` (`{ notification_type, notification }`).
+- Invalid, forged, or malformed notification events are skipped so one bad relay event does not terminate the stream; relay failures surface as `RelayError`.
+- Supports the documented notification types, including `payment_received`, `payment_sent`, and extension 03's `hold_invoice_accepted`.
 
 ### Payment sessions
 
@@ -180,7 +212,7 @@ const status = yield* Zap.checkZapStatus(invoice, checkingId, relays?, options?)
   - On reconnect, active exchanges re-send their `REQ` subscriptions with the same subscription id. An exchange's request `EVENT` is published at most once for that exchange and is not republished after a reconnect.
   - Pending exchanges are not failed immediately on disconnect; they wait for reconnect or their own `timeoutSeconds`, then fail with `RelayTimeout`. `publish` waits for the connection to open and waits a short flush interval (default `500ms`) before resolving.
   - `Relay.makeLayer(options?)` accepts `createSocket` for tests plus reconnect timing and publish flush overrides. Closing the layer scope closes sockets, cancels reconnect timers, and fails pending operations with `RelayError`.
-- Schemas and types: `NwcInfoSchema`, `NwcEncryptionSchema`, `NwcResponseSchema`, `TransactionSchema`, `NostrEventSchema`, `NostrFilterSchema`, `PaymentStateSchema`, and their derived types.
+- Schemas and types: `NwcInfoSchema`, `NwcEncryptionSchema`, `NwcResponseSchema`, `TransactionSchema`, `TlvRecordSchema`, `NwcNotificationSchema`, `PaymentRecordSchema`, `NostrEventSchema`, `NostrFilterSchema`, `PaymentStateSchema`, and their derived types.
 
 ## Errors
 
@@ -212,7 +244,7 @@ Use `Effect.catchTag` for expected, recoverable failures; defects and interrupti
 Effect.provide(Layer.mergeAll(Relay.layer, FetchHttpClient.layer));
 ```
 
-Tests supply fake implementations through `Layer.succeed(Relay, { exchange, publish })` or `Effect.provideService(HttpClient.HttpClient, stubClient)` and run with `@effect/vitest`'s `it.effect`:
+Tests supply fake implementations through `Layer.succeed(Relay, { exchange, publish, subscribe })` or `Effect.provideService(HttpClient.HttpClient, stubClient)` and run with `@effect/vitest`'s `it.effect`:
 
 ```ts
 it.effect("getBalance decodes the wallet response", () =>
@@ -223,7 +255,7 @@ it.effect("getBalance decodes the wallet response", () =>
 );
 ```
 
-The test suite covers pairing parsing, the official NIP-44 v2 test vectors (conversation keys, message keys, short and long payloads, extended length-prefix boundary cases, and invalid payloads), NIP-44 message round trips, NIP-47 encryption negotiation and NIP-04 fallback, NIP-04 encryption, event signing/verification, response forgery/tampering rejection, NWC request/response round trips against a fake wallet relay, wallet errors, timeouts, response decoding failures, persistent relay socket reuse/reconnect/resubscribe behavior, payment session polling/cancellation/expiry/error states, payment lookup, invoice listing, LNURL zap requests, and zap receipts:
+The test suite covers pairing parsing, the official NIP-44 v2 test vectors (conversation keys, message keys, short and long payloads, extended length-prefix boundary cases, and invalid payloads), NIP-44 message round trips, NIP-47 encryption negotiation and NIP-04 fallback, NIP-04 encryption, event signing/verification, response forgery/tampering rejection, NWC request/response round trips against a fake wallet relay, wallet errors, timeouts, response decoding failures, persistent relay socket reuse/reconnect/resubscribe behavior, payment session polling/cancellation/expiry/error states, pay_invoice, pay_keysend, hold invoice extension 03 methods, payment lookup, invoice listing, capability discovery, verified notification streams (NIP-44 and NIP-04), subscription reconnect/resubscribe, LNURL zap requests, and zap receipts:
 
 ```sh
 pnpm check             # typecheck + oxlint --deny-warnings + oxfmt --check + vitest

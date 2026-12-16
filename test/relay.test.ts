@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { Effect, Fiber } from "effect";
+import { Effect, Fiber, Stream } from "effect";
 import { TestClock } from "effect/testing";
 import * as Crypto from "../src/codec.js";
 import { Relay, type RelaySocket, type RelayRequest } from "../src/index.js";
@@ -210,6 +210,126 @@ describe("Relay persistent layer", () => {
         const events = yield* Fiber.join(exchange);
         assert.strictEqual(events[0]?.id, response.id);
         assert.strictEqual(sockets.length, 2);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("subscribes on the shared socket and unsubscribes when the stream ends", () =>
+    Effect.gen(function* () {
+      const { response } = yield* eventFixture;
+      const sockets: Array<FakeSocket> = [];
+      const layer = Relay.makeLayer({
+        createSocket: (url) => {
+          const socket = new FakeSocket(url);
+          sockets.push(socket);
+          return socket as unknown as RelaySocket;
+        },
+        publishFlushMillis: 0,
+      });
+
+      yield* Effect.gen(function* () {
+        const relay = yield* Relay;
+        const event = yield* Effect.forkChild(
+          relay
+            .subscribe({
+              url: "wss://relay.test",
+              filter: {
+                kinds: [23197],
+                authors: ["22".repeat(32)],
+                "#p": ["33".repeat(32)],
+              },
+            })
+            .pipe(Stream.runHead),
+        );
+
+        yield* yieldUntil(() => sockets.length === 1);
+        const socket = sockets[0];
+        assert.isDefined(socket);
+        if (socket === undefined) return;
+        socket.open();
+        yield* yieldUntil(() => socket.sent.length >= 1);
+        const req = parseMessage(socket.sent[0] ?? "");
+        assert.strictEqual(req[0], "REQ");
+        assert.strictEqual(typeof req[1], "string");
+        assert.deepStrictEqual(req[2], {
+          kinds: [23197],
+          authors: ["22".repeat(32)],
+          "#p": ["33".repeat(32)],
+        });
+
+        socket.message(["EVENT", req[1], response]);
+        const received = yield* Fiber.join(event);
+        assert.isTrue(received._tag === "Some");
+        if (received._tag === "Some") {
+          assert.strictEqual(received.value.id, response.id);
+        }
+        yield* yieldUntil(() =>
+          socket.sent.some((raw) => {
+            const message = parseMessage(raw);
+            return message[0] === "CLOSE" && message[1] === req[1];
+          }),
+        );
+        assert.isFalse(socket.closed);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("resubscribes active notification streams after reconnect", () =>
+    Effect.gen(function* () {
+      const { response } = yield* eventFixture;
+      const sockets: Array<FakeSocket> = [];
+      const layer = Relay.makeLayer({
+        createSocket: (url) => {
+          const socket = new FakeSocket(url);
+          sockets.push(socket);
+          return socket as unknown as RelaySocket;
+        },
+        reconnectInitialDelayMillis: 100,
+        reconnectFactor: 2,
+        reconnectMaxDelayMillis: 1000,
+        publishFlushMillis: 0,
+      });
+
+      yield* Effect.gen(function* () {
+        const relay = yield* Relay;
+        const event = yield* Effect.forkChild(
+          relay
+            .subscribe({
+              url: "wss://relay.test",
+              filter: { kinds: [23197], "#p": ["33".repeat(32)] },
+            })
+            .pipe(Stream.runHead),
+        );
+
+        yield* yieldUntil(() => sockets.length === 1);
+        const firstSocket = sockets[0];
+        assert.isDefined(firstSocket);
+        if (firstSocket === undefined) return;
+        firstSocket.open();
+        yield* yieldUntil(() => firstSocket.sent.length >= 1);
+        const firstReq = parseMessage(firstSocket.sent[0] ?? "");
+        assert.strictEqual(firstReq[0], "REQ");
+
+        firstSocket.close();
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("100 millis");
+        yield* yieldUntil(() => sockets.length === 2);
+        const secondSocket = sockets[1];
+        assert.isDefined(secondSocket);
+        if (secondSocket === undefined) return;
+        secondSocket.open();
+        yield* yieldUntil(() => secondSocket.sent.length >= 1);
+        const resent = parseMessage(secondSocket.sent[0] ?? "");
+        assert.strictEqual(resent[0], "REQ");
+        assert.strictEqual(resent[1], firstReq[1]);
+        assert.deepStrictEqual(resent[2], firstReq[2]);
+
+        secondSocket.message(["EVENT", resent[1], response]);
+        const received = yield* Fiber.join(event);
+        assert.isTrue(received._tag === "Some");
+        if (received._tag === "Some") {
+          assert.strictEqual(received.value.id, response.id);
+        }
       }).pipe(Effect.provide(layer));
     }),
   );

@@ -30,6 +30,7 @@ const relayLayer = (service: Partial<RelayService>): Layer.Layer<Relay> =>
   Layer.succeed(Relay, {
     exchange: () => Effect.succeed([]),
     publish: () => Effect.void,
+    subscribe: () => Stream.empty,
     ...service,
   });
 
