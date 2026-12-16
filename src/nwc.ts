@@ -1,4 +1,4 @@
-import { Effect, Schema, Stream } from "effect";
+import { Effect, Option, Schema, Stream } from "effect";
 import * as Crypto from "./codec.js";
 import {
   CryptoError,
@@ -12,19 +12,27 @@ import {
 import * as Nip44 from "./nip44.js";
 import { Relay } from "./relay.js";
 import {
+  Bip321PayResultSchema,
+  Bip321ReceiveResultSchema,
   GetBalanceResultSchema,
+  GetBudgetResultSchema,
   GetInfoResultSchema,
   ListTransactionsResultSchema,
+  MakeOfferResultSchema,
   NwcInfoSchema,
   NwcNotificationSchema,
   NwcResponseSchema,
   PayInvoiceResultSchema,
   PaymentRecordSchema,
   TransactionSchema,
+  type Bip321PayResult,
+  type Bip321ReceiveResult,
   type EventDraft,
   type GetBalanceResult,
+  type GetBudgetResult,
   type GetInfoResult,
   type ListTransactionsResult,
+  type MakeOfferResult,
   type NostrEvent,
   type NwcEncryption,
   type NwcInfo,
@@ -77,6 +85,32 @@ export type WalletCapabilities = {
   readonly methods: ReadonlyArray<string>;
   readonly extensions: ReadonlyArray<string>;
   readonly notifications: ReadonlyArray<string>;
+};
+
+export type MakeOfferParams = {
+  /** Amount per payment in msats; omit or pass null for a variable-amount offer. */
+  readonly amount?: number | null;
+  readonly description?: string;
+  readonly issuer?: string;
+  readonly singleUse?: boolean;
+  readonly expiresAt?: number;
+  readonly metadata?: Record<string, unknown>;
+};
+
+export type Bip321PayParams = {
+  /** BIP-321 URI, e.g. bitcoin:?lno=lno1... */
+  readonly payment: string;
+  /** Required when the selected instruction has no amount. */
+  readonly amount?: number;
+  readonly maxFee?: number;
+  readonly payerNote?: string;
+  readonly metadata?: Record<string, unknown>;
+};
+
+export type Bip321ReceiveParams = {
+  readonly amount?: number | null;
+  readonly description?: string;
+  readonly metadata?: Record<string, unknown>;
 };
 
 export type ListTransactionsParams = {
@@ -562,6 +596,82 @@ export const lookupPayment = Effect.fn("Nwc.lookupPayment")(function* (
   const result = yield* requestRaw(info, "lookup_payment", requestParams, options);
   return yield* decodeResult(PaymentRecordSchema, "lookup_payment", result);
 });
+
+export const makeOffer = Effect.fn("Nwc.makeOffer")(function* (
+  info: NwcInfo,
+  params: MakeOfferParams = {},
+  options: NwcRequestOptions = {},
+): Effect.fn.Return<MakeOfferResult, NwcRequestError, Relay> {
+  const requestParams = {
+    ...(params.amount === undefined ? {} : { amount: params.amount }),
+    ...(params.description === undefined ? {} : { description: params.description }),
+    ...(params.issuer === undefined ? {} : { issuer: params.issuer }),
+    ...(params.singleUse === undefined ? {} : { single_use: params.singleUse }),
+    ...(params.expiresAt === undefined ? {} : { expires_at: params.expiresAt }),
+    ...(params.metadata === undefined ? {} : { metadata: params.metadata }),
+  };
+  const result = yield* requestRaw(info, "make_offer", requestParams, options);
+  return yield* decodeResult(MakeOfferResultSchema, "make_offer", result);
+});
+
+export const getBudget = Effect.fn("Nwc.getBudget")(function* (
+  info: NwcInfo,
+  options: NwcRequestOptions = {},
+): Effect.fn.Return<GetBudgetResult, NwcRequestError, Relay> {
+  const result = yield* requestRaw(info, "get_budget", {}, options);
+  return yield* decodeResult(GetBudgetResultSchema, "get_budget", result);
+});
+
+export const logout = Effect.fn("Nwc.logout")(function* (
+  info: NwcInfo,
+  options: NwcRequestOptions = {},
+): Effect.fn.Return<void, NwcRequestError, Relay> {
+  // NWC-14: UNAUTHORIZED means the connection is already revoked, which is a successful logout.
+  const result = yield* requestRaw(info, "logout", {}, options).pipe(
+    Effect.matchEffect({
+      onFailure: (error) =>
+        error._tag === "WalletError" && error.code === "UNAUTHORIZED"
+          ? Effect.succeed(Option.none<unknown>())
+          : Effect.fail(error),
+      onSuccess: (value) => Effect.succeed(Option.some(value)),
+    }),
+  );
+  if (Option.isNone(result)) return;
+  yield* decodeResult(Schema.Struct({}), "logout", result.value);
+});
+
+export const payBip321 = Effect.fn("Nwc.payBip321")(function* (
+  info: NwcInfo,
+  params: Bip321PayParams,
+  options: NwcRequestOptions = {},
+): Effect.fn.Return<Bip321PayResult, NwcRequestError, Relay> {
+  const requestParams = {
+    payment: params.payment,
+    ...(params.amount === undefined ? {} : { amount: params.amount }),
+    ...(params.maxFee === undefined ? {} : { max_fee: params.maxFee }),
+    ...(params.payerNote === undefined ? {} : { payer_note: params.payerNote }),
+    ...(params.metadata === undefined ? {} : { metadata: params.metadata }),
+  };
+  const result = yield* requestRaw(info, "pay", requestParams, options);
+  return yield* decodeResult(Bip321PayResultSchema, "pay", result);
+});
+
+export const receiveBip321 = Effect.fn("Nwc.receiveBip321")(function* (
+  info: NwcInfo,
+  params: Bip321ReceiveParams = {},
+  options: NwcRequestOptions = {},
+): Effect.fn.Return<Bip321ReceiveResult, NwcRequestError, Relay> {
+  const requestParams = {
+    ...(params.amount === undefined ? {} : { amount: params.amount }),
+    ...(params.description === undefined ? {} : { description: params.description }),
+    ...(params.metadata === undefined ? {} : { metadata: params.metadata }),
+  };
+  const result = yield* requestRaw(info, "receive", requestParams, options);
+  return yield* decodeResult(Bip321ReceiveResultSchema, "receive", result);
+});
+
+export const pay = payBip321;
+export const receive = receiveBip321;
 
 export const tryToPayInvoice = Effect.fn("Nwc.tryToPayInvoice")(function* (
   info: NwcInfo,

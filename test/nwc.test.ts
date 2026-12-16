@@ -1016,4 +1016,256 @@ describe("Nwc", () => {
       assert.strictEqual(received[0]?.notification.settle_deadline, 800_000);
     }),
   );
+
+  it.effect("makeOffer sends BOLT12 offer params and decodes fixed and variable offers", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      const calls: Array<Record<string, unknown>> = [];
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            assert.strictEqual(body.method, "make_offer");
+            calls.push(body.params);
+            const fixed = body.params["amount"] !== undefined;
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "make_offer",
+              result: {
+                offer_id: fixed ? "ab".repeat(32) : "cd".repeat(32),
+                offer: fixed ? "lno1fixed" : "lno1variable",
+                amount: fixed ? body.params["amount"] : null,
+                ...(fixed ? { description: "coffee" } : {}),
+                ...(fixed ? { issuer: "example.com" } : {}),
+                single_use: fixed ? true : false,
+                created_at: 1700000000,
+                ...(fixed ? { expires_at: 1700000100 } : {}),
+              },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+
+      const fixed = yield* Nwc.makeOffer(info, {
+        amount: 123_000,
+        description: "coffee",
+        issuer: "example.com",
+        singleUse: true,
+        expiresAt: 1700000100,
+        metadata: { order: "42" },
+      }).pipe(Effect.provide(layer));
+      const variable = yield* Nwc.makeOffer(info).pipe(Effect.provide(layer));
+
+      assert.strictEqual(fixed.offer, "lno1fixed");
+      assert.strictEqual(fixed.amount, 123_000);
+      assert.isTrue(fixed.single_use);
+      assert.strictEqual(fixed.expires_at, 1700000100);
+      assert.strictEqual(variable.offer, "lno1variable");
+      assert.isNull(variable.amount);
+      assert.isFalse(variable.single_use);
+      assert.deepStrictEqual(calls, [
+        {
+          amount: 123_000,
+          description: "coffee",
+          issuer: "example.com",
+          single_use: true,
+          expires_at: 1700000100,
+          metadata: { order: "42" },
+        },
+        {},
+      ]);
+    }),
+  );
+
+  it.effect("getBudget decodes configured, zero, and absent budgets", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      const results: ReadonlyArray<Record<string, unknown>> = [
+        {
+          used_budget: 10_000,
+          total_budget: 100_000,
+          renews_at: 1693876973,
+          renewal_period: "monthly",
+        },
+        {
+          used_budget: 0,
+          total_budget: 0,
+          renewal_period: "never",
+        },
+        {},
+      ];
+      let callIndex = 0;
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            assert.strictEqual(body.method, "get_budget");
+            assert.deepStrictEqual(body.params, {});
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "get_budget",
+              result: results[callIndex++] ?? {},
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+
+      const configured = yield* Nwc.getBudget(info).pipe(Effect.provide(layer));
+      const zero = yield* Nwc.getBudget(info).pipe(Effect.provide(layer));
+      const absent = yield* Nwc.getBudget(info).pipe(Effect.provide(layer));
+
+      assert.deepStrictEqual(configured, results[0]);
+      assert.strictEqual(zero.total_budget, 0);
+      assert.strictEqual(zero.renewal_period, "never");
+      assert.isUndefined(zero.renews_at);
+      assert.deepStrictEqual(absent, {});
+      assert.isUndefined(absent.total_budget);
+    }),
+  );
+
+  it.effect("logout revokes with empty params and treats UNAUTHORIZED as success", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      let calls = 0;
+      let mode: "success" | "unauthorized" | "restricted" = "success";
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            assert.strictEqual(body.method, "logout");
+            assert.deepStrictEqual(body.params, {});
+            calls += 1;
+            const payload =
+              mode === "success"
+                ? { result_type: "logout", result: {} }
+                : {
+                    result_type: "logout",
+                    error: {
+                      code: mode === "unauthorized" ? "UNAUTHORIZED" : "RESTRICTED",
+                      message: "revoked",
+                    },
+                  };
+            const responseEvent = yield* walletResponse(
+              walletPrivkey,
+              info.walletPubkey,
+              event,
+              payload,
+            );
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+
+      yield* Nwc.logout(info).pipe(Effect.provide(layer));
+      mode = "unauthorized";
+      yield* Nwc.logout(info).pipe(Effect.provide(layer));
+      mode = "restricted";
+      const error = yield* Nwc.logout(info).pipe(Effect.provide(layer), Effect.flip);
+      assert.strictEqual(calls, 3);
+      assert.strictEqual(error._tag, "WalletError");
+      if (error._tag === "WalletError") {
+        assert.strictEqual(error.code, "RESTRICTED");
+      }
+    }),
+  );
+
+  it.effect("payBip321 forwards pay params and decodes payment result", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      let observedParams: Record<string, unknown> | undefined;
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            assert.strictEqual(body.method, "pay");
+            observedParams = body.params;
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "pay",
+              result: {
+                transaction_id: "tx-bip321",
+                state: "settled",
+                instruction_type: "bolt12",
+                amount: 123_000,
+                fees_paid: 1000,
+                payment_hash: "ab".repeat(32),
+                preimage: "cd".repeat(32),
+                payer_proof: "lnp1proof",
+                txid: "onchain-tx",
+                created_at: 1700000000,
+                settled_at: 1700000005,
+              },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+      const result = yield* Nwc.payBip321(info, {
+        payment: "bitcoin:?lno=lno1offer",
+        amount: 123_000,
+        maxFee: 1000,
+        payerNote: "thanks",
+        metadata: { memo: "test" },
+      }).pipe(Effect.provide(layer));
+
+      assert.strictEqual(Nwc.pay, Nwc.payBip321);
+      assert.deepStrictEqual(observedParams, {
+        payment: "bitcoin:?lno=lno1offer",
+        amount: 123_000,
+        max_fee: 1000,
+        payer_note: "thanks",
+        metadata: { memo: "test" },
+      });
+      assert.strictEqual(result.transaction_id, "tx-bip321");
+      assert.strictEqual(result.instruction_type, "bolt12");
+      assert.strictEqual(result.fees_paid, 1000);
+      assert.strictEqual(result.payer_proof, "lnp1proof");
+      assert.strictEqual(result.txid, "onchain-tx");
+      assert.strictEqual(result.settled_at, 1700000005);
+    }),
+  );
+
+  it.effect("receiveBip321 forwards optional params and decodes the BIP-321 URI", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      const calls: Array<Record<string, unknown>> = [];
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            assert.strictEqual(body.method, "receive");
+            calls.push(body.params);
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "receive",
+              result: {
+                bip321: "bitcoin:?lightning=lnbc1&lno=lno1",
+                transaction_id: "receive-1",
+              },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+
+      const variable = yield* Nwc.receiveBip321(info).pipe(Effect.provide(layer));
+      const fixed = yield* Nwc.receive(info, {
+        amount: 50_000,
+        description: "tip",
+        metadata: { source: "app" },
+      }).pipe(Effect.provide(layer));
+
+      assert.strictEqual(Nwc.receive, Nwc.receiveBip321);
+      assert.strictEqual(variable.bip321, "bitcoin:?lightning=lnbc1&lno=lno1");
+      assert.strictEqual(variable.transaction_id, "receive-1");
+      assert.strictEqual(fixed.bip321, "bitcoin:?lightning=lnbc1&lno=lno1");
+      assert.deepStrictEqual(calls, [
+        {},
+        { amount: 50_000, description: "tip", metadata: { source: "app" } },
+      ]);
+    }),
+  );
 });

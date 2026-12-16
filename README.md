@@ -8,7 +8,7 @@ This is an Effect port of [supertestnet/nwcjs](https://github.com/supertestnet/n
 
 - **NIP-44 v2 by default with NIP-47 negotiation.** Connection info events (kind `13194`) are read for the `encryption` tag; `nip44_v2` is preferred and `nip04` is kept as a fallback for legacy wallets. Request events include the negotiated `["encryption", scheme]` tag.
 - **Verified responses before decryption.** Every NWC response must be kind `23195`, be authored by the paired wallet pubkey, carry the matching `e` (request id) and `p` (app pubkey) tags, have a recomputed event id, and pass Schnorr signature verification before any ciphertext is decrypted. The relay filter also constrains `authors` to the wallet. Notification events are verified the same way before decryption.
-- **NWC extensions and notifications.** Supports keysend (`pay_keysend`), hold invoices (`make_hold_invoice` / `settle_hold_invoice` / `cancel_hold_invoice`), payment lookup (`lookup_payment`), transaction history (`list_transactions`), info-event capability discovery, and verified payment notification streams (`payment_received`, `payment_sent`, `hold_invoice_accepted`).
+- **NWC extensions and notifications.** Supports keysend (`pay_keysend`), hold invoices (`make_hold_invoice` / `settle_hold_invoice` / `cancel_hold_invoice`), payment lookup (`lookup_payment`), transaction history (`list_transactions`), BOLT12 offers (`make_offer`), connection budgets (`get_budget`), connection revocation (`logout`), BIP-321 payments and receive URIs (`pay` / `receive`), info-event capability discovery, and verified payment notification streams (`payment_received`, `payment_sent`, `hold_invoice_accepted`).
 - **Persistent relay connections.** `Relay.layer` keeps one WebSocket per relay URL, correlates responses and subscriptions by subscription id, reconnects with exponential backoff, and automatically re-subscribes pending exchanges and notification streams without ever republishing a request event. Pending exchanges still honor their individual timeouts.
 - **Effect-native payment sessions.** The `Session` module exposes a schema-tagged payment state machine (`Idle`, `Ready`, `CreatingInvoice`, `AwaitingPayment`, `Settled`, `Expired`, `Canceled`, `Failed`) driven by a `SubscriptionRef` stream, with background invoice polling, an overall payment timeout, and cancellation by fiber interruption.
 - **Lazy, composable effects.** Every operation returns an `Effect` instead of starting work immediately. No method runs its own runtime or hides a `Promise` inside the library.
@@ -112,11 +112,22 @@ All request methods accept an optional last argument `{ timeoutSeconds?: number,
 | `Nwc.payKeysend(info, amountSats, pubkey, details?, options?)` | `pay_keysend`         | `{ preimage, fees_paid? }`                   |
 | `Nwc.lookupPayment(info, params, options?)`                    | `lookup_payment`      | `PaymentRecord`                              |
 | `Nwc.listTransactions(info, params?, options?)`                | `list_transactions`   | `{ transactions, total_count? }`             |
+| `Nwc.makeOffer(info, params?, options?)`                       | `make_offer`          | `MakeOfferResult`                            |
+| `Nwc.getBudget(info, options?)`                                | `get_budget`          | `GetBudgetResult` (empty when unbudgeted)    |
+| `Nwc.logout(info, options?)`                                   | `logout`              | `void`                                       |
+| `Nwc.payBip321(info, params, options?)` (alias `pay`)          | `pay`                 | `Bip321PayResult`                            |
+| `Nwc.receiveBip321(info, params?, options?)` (alias `receive`) | `receive`             | `{ bip321, transaction_id? }`                |
 | `Nwc.notifications(info, options?)`                            | stream (23196/23197)  | `Stream<NwcNotification, RelayError, Relay>` |
 
 `makeHodlInvoice`, `settleHodlInvoice`, and `cancelHodlInvoice` remain as aliases of the extension 03 `Hold` names for backwards compatibility.
 
-`payKeysend` accepts `{ preimage?, tlvRecords?, metadata? }` and sends `amount` in msats and `tlv_records` when provided. `lookupPayment` accepts either `{ transactionId }`, a BOLT11 selector `{ paymentHash }` / `{ invoice }` (or both), or the extension selector `{ paymentType, lookup }`.
+`payKeysend` accepts `{ preimage?, tlvRecords?, metadata? }` and sends `amount` in msats and `tlv_records` when provided. `lookupPayment` accepts either `{ transactionId }`, a BOLT11 selector `{ paymentHash }` / `{ invoice }` (or both), or the extension selector `{ paymentType, lookup }` — for example `{ paymentType: "bolt12", lookup: { offer_id, payment_hash } }` or `{ paymentType: "bolt12", lookup: { invoice } }`.
+
+`makeOffer` accepts `{ amount?, description?, issuer?, singleUse?, expiresAt?, metadata? }`; omit `amount` or pass `null` for a variable-amount offer, and it decodes `{ offer_id, offer, amount, single_use, ... }`.
+
+`getBudget` returns `{}` when the connection has no configured budget; a zero `total_budget` is a real zero spending limit and is kept distinct from an absent budget. `logout` sends empty params and treats a wallet `UNAUTHORIZED` response as a successful logout, since the connection is already revoked.
+
+`payBip321` accepts `{ payment, amount?, maxFee?, payerNote?, metadata? }` and maps `maxFee` / `payerNote` to `max_fee` / `payer_note`. `receiveBip321` accepts `{ amount?, description?, metadata? }` and returns `{ bip321, transaction_id? }`; `Nwc.pay` and `Nwc.receive` are aliases for the method-name spellings.
 
 `tryToPayInvoice` publishes the signed request without waiting for the payment result and returns the request event id. Follow up with `didPaymentSucceed` (or `checkInvoice`) to see whether it settled; it also honors the resolved encryption scheme and includes the `encryption` tag.
 
@@ -212,7 +223,7 @@ const status = yield* Zap.checkZapStatus(invoice, checkingId, relays?, options?)
   - On reconnect, active exchanges re-send their `REQ` subscriptions with the same subscription id. An exchange's request `EVENT` is published at most once for that exchange and is not republished after a reconnect.
   - Pending exchanges are not failed immediately on disconnect; they wait for reconnect or their own `timeoutSeconds`, then fail with `RelayTimeout`. `publish` waits for the connection to open and waits a short flush interval (default `500ms`) before resolving.
   - `Relay.makeLayer(options?)` accepts `createSocket` for tests plus reconnect timing and publish flush overrides. Closing the layer scope closes sockets, cancels reconnect timers, and fails pending operations with `RelayError`.
-- Schemas and types: `NwcInfoSchema`, `NwcEncryptionSchema`, `NwcResponseSchema`, `TransactionSchema`, `TlvRecordSchema`, `NwcNotificationSchema`, `PaymentRecordSchema`, `NostrEventSchema`, `NostrFilterSchema`, `PaymentStateSchema`, and their derived types.
+- Schemas and types: `NwcInfoSchema`, `NwcEncryptionSchema`, `NwcResponseSchema`, `TransactionSchema`, `TlvRecordSchema`, `NwcNotificationSchema`, `PaymentRecordSchema`, `MakeOfferResultSchema`, `GetBudgetResultSchema`, `Bip321PayResultSchema`, `Bip321ReceiveResultSchema`, `NostrEventSchema`, `NostrFilterSchema`, `PaymentStateSchema`, and their derived types.
 
 ## Errors
 
@@ -255,7 +266,7 @@ it.effect("getBalance decodes the wallet response", () =>
 );
 ```
 
-The test suite covers pairing parsing, the official NIP-44 v2 test vectors (conversation keys, message keys, short and long payloads, extended length-prefix boundary cases, and invalid payloads), NIP-44 message round trips, NIP-47 encryption negotiation and NIP-04 fallback, NIP-04 encryption, event signing/verification, response forgery/tampering rejection, NWC request/response round trips against a fake wallet relay, wallet errors, timeouts, response decoding failures, persistent relay socket reuse/reconnect/resubscribe behavior, payment session polling/cancellation/expiry/error states, pay_invoice, pay_keysend, hold invoice extension 03 methods, payment lookup, invoice listing, capability discovery, verified notification streams (NIP-44 and NIP-04), subscription reconnect/resubscribe, LNURL zap requests, and zap receipts:
+The test suite covers pairing parsing, the official NIP-44 v2 test vectors (conversation keys, message keys, short and long payloads, extended length-prefix boundary cases, and invalid payloads), NIP-44 message round trips, NIP-47 encryption negotiation and NIP-04 fallback, NIP-04 encryption, event signing/verification, response forgery/tampering rejection, NWC request/response round trips against a fake wallet relay, wallet errors, timeouts, response decoding failures, persistent relay socket reuse/reconnect/resubscribe behavior, payment session polling/cancellation/expiry/error states, pay_invoice, pay_keysend, hold invoice extension 03 methods, payment lookup, invoice listing, BOLT12 offers, connection budgets (including empty and zero), logout/revocation handling, BIP-321 pay and receive, capability discovery, verified notification streams (NIP-44 and NIP-04), subscription reconnect/resubscribe, LNURL zap requests, and zap receipts:
 
 ```sh
 pnpm check             # typecheck + oxlint --deny-warnings + oxfmt --check + vitest

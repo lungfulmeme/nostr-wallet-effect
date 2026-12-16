@@ -128,6 +128,58 @@ export const PayInvoiceResultSchema = Schema.Struct({
 });
 export type PayInvoiceResult = typeof PayInvoiceResultSchema.Type;
 
+export const MakeOfferResultSchema = Schema.Struct({
+  offer_id: Schema.String,
+  offer: Schema.String,
+  amount: Schema.NullOr(Schema.Number),
+  description: Schema.optional(Schema.String),
+  issuer: Schema.optional(Schema.String),
+  single_use: Schema.Boolean,
+  created_at: Schema.Number,
+  expires_at: Schema.optional(Schema.Number),
+});
+export type MakeOfferResult = typeof MakeOfferResultSchema.Type;
+
+export const RenewalPeriodSchema = Schema.Literals([
+  "daily",
+  "weekly",
+  "monthly",
+  "yearly",
+  "never",
+]);
+export type RenewalPeriod = typeof RenewalPeriodSchema.Type;
+
+/** An empty object means no budget is configured; zero values are real limits. */
+export const GetBudgetResultSchema = Schema.Struct({
+  used_budget: Schema.optional(Schema.Number),
+  total_budget: Schema.optional(Schema.Number),
+  renews_at: Schema.optional(Schema.Number),
+  renewal_period: Schema.optional(RenewalPeriodSchema),
+});
+export type GetBudgetResult = typeof GetBudgetResultSchema.Type;
+
+export const Bip321PayResultSchema = Schema.Struct({
+  transaction_id: Schema.String,
+  state: Schema.Literals(["pending", "settled", "failed"]),
+  instruction_type: Schema.Literals(["bolt11", "bolt12"]),
+  amount: Schema.Number,
+  fees_paid: Schema.optional(Schema.Number),
+  payment_hash: Schema.optional(Schema.String),
+  preimage: Schema.optional(Schema.String),
+  payer_proof: Schema.optional(Schema.String),
+  txid: Schema.optional(Schema.String),
+  failure_reason: Schema.optional(Schema.String),
+  created_at: Schema.Number,
+  settled_at: Schema.optional(Schema.Number),
+});
+export type Bip321PayResult = typeof Bip321PayResultSchema.Type;
+
+export const Bip321ReceiveResultSchema = Schema.Struct({
+  bip321: Schema.String,
+  transaction_id: Schema.optional(Schema.String),
+});
+export type Bip321ReceiveResult = typeof Bip321ReceiveResultSchema.Type;
+
 const NwcErrorSchema = Schema.Struct({
   code: Schema.String,
   message: Schema.String,
