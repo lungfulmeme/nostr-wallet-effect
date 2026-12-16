@@ -1,0 +1,17 @@
+pre-commit:
+  parallel: true
+  jobs:
+    - name: format
+      glob: "*.{ts,js,json,md,yml,yaml}"
+      run: pnpm exec oxfmt --write {staged_files}
+      stage_fixed: true
+    - name: lint
+      glob: "*.{ts,js}"
+      run: pnpm exec oxlint --deny-warnings {staged_files}
+
+pre-push:
+  jobs:
+    - name: check
+      run: pnpm check
+    - name: package
+      run: pnpm run check:package

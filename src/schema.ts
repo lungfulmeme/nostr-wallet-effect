@@ -1,0 +1,112 @@
+import { Schema } from "effect";
+
+export const Hex64 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
+export const RelayUrl = Schema.String.check(Schema.isPattern(/^wss?:\/\/\S+$/));
+
+export const NwcEncryptionSchema = Schema.Literals(["nip44_v2", "nip04"]);
+export type NwcEncryption = typeof NwcEncryptionSchema.Type;
+
+export const NwcInfoSchema = Schema.Struct({
+  walletPubkey: Hex64,
+  appPrivkey: Hex64,
+  appPubkey: Hex64,
+  relay: RelayUrl,
+  lud16: Schema.optional(Schema.String),
+  encryption: Schema.optional(NwcEncryptionSchema),
+});
+export type NwcInfo = typeof NwcInfoSchema.Type;
+
+export const NostrEventSchema = Schema.Struct({
+  id: Schema.String,
+  pubkey: Schema.String,
+  created_at: Schema.Number,
+  kind: Schema.Number,
+  tags: Schema.Array(Schema.Array(Schema.String)),
+  content: Schema.String,
+  sig: Schema.String,
+});
+export type NostrEvent = typeof NostrEventSchema.Type;
+export type EventDraft = Omit<NostrEvent, "id" | "sig">;
+export type SignedEvent = NostrEvent;
+
+export const NostrFilterSchema = Schema.Struct({
+  ids: Schema.optional(Schema.Array(Schema.String)),
+  authors: Schema.optional(Schema.Array(Schema.String)),
+  kinds: Schema.optional(Schema.Array(Schema.Number)),
+  since: Schema.optional(Schema.Number),
+  until: Schema.optional(Schema.Number),
+  limit: Schema.optional(Schema.Number),
+  "#e": Schema.optional(Schema.Array(Schema.String)),
+  "#p": Schema.optional(Schema.Array(Schema.String)),
+});
+export type NostrFilter = typeof NostrFilterSchema.Type;
+
+export const TransactionSchema = Schema.Struct({
+  type: Schema.optional(Schema.Literals(["incoming", "outgoing"])),
+  state: Schema.optional(Schema.String),
+  invoice: Schema.optional(Schema.String),
+  description: Schema.optional(Schema.NullOr(Schema.String)),
+  description_hash: Schema.optional(Schema.NullOr(Schema.String)),
+  preimage: Schema.optional(Schema.NullOr(Schema.String)),
+  payment_hash: Schema.optional(Schema.String),
+  amount: Schema.optional(Schema.Number),
+  fees_paid: Schema.optional(Schema.Number),
+  created_at: Schema.optional(Schema.Number),
+  expires_at: Schema.optional(Schema.Number),
+  settled_at: Schema.optional(Schema.Number),
+  metadata: Schema.optional(Schema.Unknown),
+});
+export type Transaction = typeof TransactionSchema.Type;
+
+export const GetInfoResultSchema = Schema.Struct({
+  alias: Schema.optional(Schema.String),
+  color: Schema.optional(Schema.String),
+  pubkey: Schema.optional(Schema.String),
+  network: Schema.optional(Schema.String),
+  block_height: Schema.optional(Schema.Number),
+  block_hash: Schema.optional(Schema.String),
+  methods: Schema.optional(Schema.Array(Schema.String)),
+  notifications: Schema.optional(Schema.Array(Schema.String)),
+  extensions: Schema.optional(Schema.Array(Schema.String)),
+});
+export type GetInfoResult = typeof GetInfoResultSchema.Type;
+
+export const GetBalanceResultSchema = Schema.Struct({
+  balance: Schema.Number,
+});
+export type GetBalanceResult = typeof GetBalanceResultSchema.Type;
+
+export const ListTransactionsResultSchema = Schema.Struct({
+  transactions: Schema.Array(TransactionSchema),
+  total_count: Schema.optional(Schema.Number),
+});
+export type ListTransactionsResult = typeof ListTransactionsResultSchema.Type;
+
+export const PayInvoiceResultSchema = Schema.Struct({
+  preimage: Schema.String,
+  fees_paid: Schema.optional(Schema.Number),
+});
+export type PayInvoiceResult = typeof PayInvoiceResultSchema.Type;
+
+const NwcErrorSchema = Schema.Struct({
+  code: Schema.String,
+  message: Schema.String,
+});
+
+export const NwcResponseSchema = Schema.Struct({
+  result_type: Schema.String,
+  result: Schema.optional(Schema.Unknown),
+  error: Schema.optional(Schema.NullOr(NwcErrorSchema)),
+});
+export type NwcResponse = typeof NwcResponseSchema.Type;
+
+export const LnurlPayResponseSchema = Schema.Struct({
+  callback: Schema.String,
+  nostrPubkey: Schema.String,
+});
+export type LnurlPayResponse = typeof LnurlPayResponseSchema.Type;
+
+export const InvoiceResponseSchema = Schema.Struct({
+  pr: Schema.String,
+});
+export type InvoiceResponse = typeof InvoiceResponseSchema.Type;
