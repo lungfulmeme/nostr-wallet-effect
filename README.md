@@ -72,7 +72,9 @@ const program = Effect.gen(function* () {
 await Effect.runPromise(program);
 ```
 
-`Effect.runPromise` belongs at your application boundary (CLI entrypoint, event handler, framework integration). Library code should return `Effect` values so callers can compose, retry, time out, or trace them. See [`examples/basic.ts`](./examples/basic.ts).
+`Effect.runPromise` belongs at your application boundary (CLI entrypoint, event handler, framework integration). Library code should return `Effect` values so callers can compose, retry, time out, or trace them.
+
+More concrete flows live in [`examples/`](./examples/README.md): [notifications](./examples/notifications.ts), [payment sessions](./examples/payment-session.ts), [hold invoices](./examples/hold-invoice.ts), [extension methods](./examples/extensions.ts), and an [offline injected-relay example](./examples/injected-relay.ts).
 
 ## API
 
