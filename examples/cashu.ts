@@ -30,10 +30,7 @@ export const program = Effect.gen(function* () {
 
   if (paymentRequest !== "") {
     const parsed = yield* Cashu.parsePaymentRequest(paymentRequest);
-    const params =
-      parsed.a === undefined
-        ? { payment_request: paymentRequest, amount: 5000 }
-        : { payment_request: paymentRequest };
+    const params = parsed.a === undefined ? { paymentRequest, amount: 5000 } : { paymentRequest };
     const paid = yield* Nwc.payCashuRequest(info, params);
     yield* Effect.log(
       `Paid ${paid.amount} msats` + (paid.token === undefined ? "" : " (token returned)"),

@@ -1336,7 +1336,7 @@ describe("Nwc", () => {
           }).pipe(Effect.orDie),
       });
 
-      const result = yield* Nwc.payCashuRequest(info, { payment_request: creq }).pipe(
+      const result = yield* Nwc.payCashuRequest(info, { paymentRequest: creq }).pipe(
         Effect.provide(layer),
       );
       assert.deepStrictEqual(observedParams, { payment_request: creq });
@@ -1364,7 +1364,7 @@ describe("Nwc", () => {
       });
 
       const result = yield* Nwc.payCashuRequest(info, {
-        payment_request: creq,
+        paymentRequest: creq,
         amount: 5000,
       }).pipe(Effect.provide(layer));
       assert.deepStrictEqual(observedParams, { payment_request: creq, amount: 5000 });
@@ -1382,7 +1382,7 @@ describe("Nwc", () => {
           return Effect.succeed([]);
         },
       });
-      const error = yield* Nwc.payCashuRequest(info, { payment_request: "nope" }).pipe(
+      const error = yield* Nwc.payCashuRequest(info, { paymentRequest: "nope" }).pipe(
         Effect.provide(layer),
         Effect.flip,
       );
@@ -1442,7 +1442,7 @@ describe("Nwc", () => {
           }).pipe(Effect.orDie),
       });
 
-      const error = yield* Nwc.payCashuRequest(info, { payment_request: creq }).pipe(
+      const error = yield* Nwc.payCashuRequest(info, { paymentRequest: creq }).pipe(
         Effect.provide(layer),
         Effect.flip,
       );

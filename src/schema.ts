@@ -228,32 +228,43 @@ export type PayCashuRequestResult = typeof PayCashuRequestResultSchema.Type;
 
 // Cashu token wire schemas (NUT-00 serialization). Version A tokens carry a
 // base64url-encoded JSON payload; version B tokens carry a base64url-encoded
-// CBOR payload. Excess properties are ignored on decode.
+// CBOR payload. Required proof and keyset fields are validated; excess fields
+// are ignored on decode.
+
+const ProofAmountSchema = Schema.Int.check(Schema.isGreaterThan(0));
 
 export const CashuTokenV3ProofSchema = Schema.Struct({
-  amount: Schema.Number,
+  amount: ProofAmountSchema,
+  id: Schema.NonEmptyString,
+  secret: Schema.NonEmptyString,
+  C: Schema.NonEmptyString,
 });
 export const CashuTokenV3EntrySchema = Schema.Struct({
-  mint: Schema.String,
-  proofs: Schema.Array(CashuTokenV3ProofSchema),
+  mint: Schema.NonEmptyString,
+  proofs: Schema.Array(CashuTokenV3ProofSchema).check(Schema.isMinLength(1)),
 });
 export const CashuTokenV3JsonSchema = Schema.Struct({
-  token: Schema.Array(CashuTokenV3EntrySchema),
+  token: Schema.Array(CashuTokenV3EntrySchema).check(Schema.isMinLength(1)),
   unit: Schema.optional(Schema.String),
   memo: Schema.optional(Schema.String),
 });
 export type CashuTokenV3Json = typeof CashuTokenV3JsonSchema.Type;
 
+const CashuKeysetIdSchema = Schema.Union([Schema.Uint8Array, Schema.NonEmptyString]);
+
 export const CashuTokenV4ProofSchema = Schema.Struct({
-  a: Schema.Number,
+  a: ProofAmountSchema,
+  s: Schema.NonEmptyString,
+  c: Schema.Uint8Array,
 });
 export const CashuTokenV4KeysetSchema = Schema.Struct({
-  p: Schema.optional(Schema.Array(CashuTokenV4ProofSchema)),
+  i: CashuKeysetIdSchema,
+  p: Schema.Array(CashuTokenV4ProofSchema).check(Schema.isMinLength(1)),
 });
 export const CashuTokenV4Schema = Schema.Struct({
-  m: Schema.String,
-  u: Schema.String,
-  t: Schema.Array(CashuTokenV4KeysetSchema),
+  m: Schema.NonEmptyString,
+  u: Schema.NonEmptyString,
+  t: Schema.Array(CashuTokenV4KeysetSchema).check(Schema.isMinLength(1)),
   d: Schema.optional(Schema.String),
 });
 export type CashuTokenV4 = typeof CashuTokenV4Schema.Type;
@@ -273,10 +284,11 @@ export type ParsedCashuToken = typeof ParsedCashuTokenSchema.Type;
 
 // NUT-18 payment request wire schema.
 
+const PaymentRequestTransportTagSchema = Schema.Array(Schema.String).check(Schema.isMinLength(2));
 export const PaymentRequestTransportSchema = Schema.Struct({
   t: Schema.String,
   a: Schema.String,
-  g: Schema.optional(Schema.Array(Schema.Tuple([Schema.String, Schema.String]))),
+  g: Schema.optional(Schema.Array(PaymentRequestTransportTagSchema)),
 });
 export const PaymentRequestSupportedMethodSchema = Schema.Struct({
   mn: Schema.String,
@@ -292,6 +304,5 @@ export const PaymentRequestSchema = Schema.Struct({
   sm: Schema.optional(Schema.Array(PaymentRequestSupportedMethodSchema)),
   d: Schema.optional(Schema.String),
   t: Schema.optional(Schema.Array(PaymentRequestTransportSchema)),
-  nutroot: Schema.optional(Schema.Unknown),
 });
 export type PaymentRequest = typeof PaymentRequestSchema.Type;

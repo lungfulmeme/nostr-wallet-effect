@@ -109,9 +109,6 @@ const failureReason = (error: NwcRequestError): string => {
       return `Relay timed out during ${error.operation}`;
     case "WalletError":
       return `${error.code}: ${error.message}`;
-    case "InvalidCashuToken":
-    case "InvalidPaymentRequest":
-      return error.reason;
   }
 };
 
@@ -198,18 +195,6 @@ const makeService = (
               reason: error.reason,
             } satisfies PollOutcome),
           ),
-          Effect.catchTag("InvalidCashuToken", (error) =>
-            Effect.succeed({
-              _tag: "Failed",
-              reason: error.reason,
-            } satisfies PollOutcome),
-          ),
-          Effect.catchTag("InvalidPaymentRequest", (error) =>
-            Effect.succeed({
-              _tag: "Failed",
-              reason: error.reason,
-            } satisfies PollOutcome),
-          ),
         );
         if (outcome._tag === "Pending") return yield* Effect.fail(new PaymentPending());
         return outcome;
@@ -259,8 +244,6 @@ const makeService = (
         RelayTimeout: failState,
         WalletError: failState,
         ResponseDecodeError: failState,
-        InvalidCashuToken: failState,
-        InvalidPaymentRequest: failState,
       }),
     );
 

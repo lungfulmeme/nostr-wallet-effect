@@ -143,9 +143,9 @@ Every response is authenticated before decryption. The client checks the event k
 
 Implements the Cashu Wallet Connect (CWC) extension on top of NIP-47. Wallet info events can advertise the `receive_cashu` and `pay_cashu_request` methods.
 
-`Nwc.receiveCashu(info, params, options?)` accepts `{ token }` and sends the `receive_cashu` request. The token is parsed locally first, so malformed tokens fail with `InvalidCashuToken` before any relay exchange. Supported token serializations (NUT-00): `cashuA` + base64url(JSON) (version A), `cashuB` + base64url(CBOR) (version B), and the `cashu:` URI form. The response is decoded as `ReceiveCashuResult` (`{ amount, mint_url }`).
+`Nwc.receiveCashu(info, params, options?)` accepts `{ token }` and sends the `receive_cashu` request. The token is parsed locally first, so malformed tokens fail with `InvalidCashuToken` before any relay exchange. Supported token serializations (NUT-00): `cashuA` + base64url(JSON) (version A), `cashuB` + base64url(CBOR) (version B), and the `cashu:` URI form; standard base64 payload characters are also accepted. Required proof/keyset fields and positive integer proof amounts are validated, duplicate JSON/CBOR keys are rejected, and mint URLs are normalized by stripping trailing slashes. The response is decoded as `ReceiveCashuResult` (`{ amount, mint_url }`).
 
-`Nwc.payCashuRequest(info, params, options?)` accepts `{ payment_request, amount? }` and sends the `pay_cashu_request` request. The payment request is parsed locally first, failing with `InvalidPaymentRequest` on malformed input. Supported request encodings (NUT-18): `creqA` + base64url(CBOR), with a base64url-encoded JSON payload also accepted. The response is decoded as `PayCashuRequestResult` (`{ amount, token? }`); the `token` field is present when the payment request has no transport and the token must be delivered out-of-band.
+`Nwc.payCashuRequest(info, params, options?)` accepts `{ paymentRequest, amount? }` (mapping `paymentRequest` to the protocol's `payment_request` param) and sends the `pay_cashu_request` request. The payment request is parsed locally first, failing with `InvalidPaymentRequest` on malformed input. Supported request encodings (NUT-18): `creqA` + base64url(CBOR), with a JSON payload (base64url or standard base64) also accepted; duplicate keys are rejected, transport tags may have multiple values, and requests with `a` or `sm` must set the unit `u`. The response is decoded as `PayCashuRequestResult` (`{ amount, token? }`); the `token` field is present when the payment request has no transport and the token must be delivered out-of-band.
 
 `Nwc.getBalance` now decodes the CWC extended balance: `{ balance, max_sendable?, mints? }`, where `mints` is an array of `MintBalance` (`{ mint_url, balance, unit }`). Wallets that only return `{ balance }` keep working.
 
@@ -240,7 +240,7 @@ const status = yield* Zap.checkZapStatus(invoice, checkingId, relays?, options?)
 - `Cashu`: local Cashu token and NUT-18 payment request parsers.
   - `parseCashuToken(token)` parses `cashuA...` / `cashuB...` serialized tokens (NUT-00) into a normalized `ParsedCashuToken` (`{ mints: [{ mint, amount }], unit?, memo? }`).
   - `parsePaymentRequest(request)` parses `creqA...` encoded requests (NUT-18 CBOR, JSON fallback) into a `PaymentRequest`.
-  - Malformed inputs fail with the tagged errors `InvalidCashuToken` / `InvalidPaymentRequest`.
+  - Both parsers reject duplicate JSON/CBOR map keys and malformed inputs with the tagged errors `InvalidCashuToken` / `InvalidPaymentRequest`.
 - Schemas and types: `NwcInfoSchema`, `NwcEncryptionSchema`, `NwcResponseSchema`, `TransactionSchema`, `TlvRecordSchema`, `NwcNotificationSchema`, `PaymentRecordSchema`, `MakeOfferResultSchema`, `GetBudgetResultSchema`, `Bip321PayResultSchema`, `Bip321ReceiveResultSchema`, `NostrEventSchema`, `NostrFilterSchema`, `PaymentStateSchema`, and their derived types. Cashu/NUT-18 schemas: `ReceiveCashuResultSchema`, `PayCashuRequestResultSchema`, `MintBalanceSchema`, `CashuTokenV3JsonSchema`, `CashuTokenV4Schema`, `ParsedCashuTokenSchema`, and `PaymentRequestSchema`.
 
 ## Errors

@@ -60,9 +60,9 @@ export type NwcRequestError =
   | RelayError
   | RelayTimeout
   | WalletError
-  | ResponseDecodeError
-  | InvalidCashuToken
-  | InvalidPaymentRequest;
+  | ResponseDecodeError;
+
+export type CashuRequestError = NwcRequestError | InvalidCashuToken | InvalidPaymentRequest;
 
 export type HoldInvoiceDetails = {
   readonly paymentHash: string;
@@ -138,7 +138,7 @@ export type ReceiveCashuParams = {
 
 export type PayCashuRequestParams = {
   /** NUT-18 payment request string, e.g. a `creqA...` encoded request. */
-  readonly payment_request: string;
+  readonly paymentRequest: string;
   /** Optional amount override; required when the request has no amount. */
   readonly amount?: number;
 };
@@ -723,7 +723,7 @@ export const receiveCashu = Effect.fn("Nwc.receiveCashu")(function* (
   info: NwcInfo,
   params: ReceiveCashuParams,
   options: NwcRequestOptions = {},
-): Effect.fn.Return<ReceiveCashuResult, NwcRequestError, Relay> {
+): Effect.fn.Return<ReceiveCashuResult, CashuRequestError, Relay> {
   // Validate the token locally before sending the request.
   yield* parseCashuToken(params.token);
   const result = yield* requestRaw(info, "receive_cashu", { token: params.token }, options);
@@ -734,11 +734,11 @@ export const payCashuRequest = Effect.fn("Nwc.payCashuRequest")(function* (
   info: NwcInfo,
   params: PayCashuRequestParams,
   options: NwcRequestOptions = {},
-): Effect.fn.Return<PayCashuRequestResult, NwcRequestError, Relay> {
+): Effect.fn.Return<PayCashuRequestResult, CashuRequestError, Relay> {
   // Validate the payment request locally before sending the request.
-  yield* parsePaymentRequest(params.payment_request);
+  yield* parsePaymentRequest(params.paymentRequest);
   const requestParams = {
-    payment_request: params.payment_request,
+    payment_request: params.paymentRequest,
     ...(params.amount === undefined ? {} : { amount: params.amount }),
   };
   const result = yield* requestRaw(info, "pay_cashu_request", requestParams, options);
