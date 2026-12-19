@@ -2,6 +2,7 @@ export * as Crypto from "./codec.js";
 export * from "./errors.js";
 export * as Nip44 from "./nip44.js";
 export * as Nwc from "./nwc.js";
+export * as Cashu from "./cashu.js";
 export {
   Relay,
   type RelayLayerOptions,

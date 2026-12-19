@@ -2,7 +2,9 @@ import { Effect, Option, Schema, Stream } from "effect";
 import * as Crypto from "./codec.js";
 import {
   CryptoError,
+  InvalidCashuToken,
   InvalidPairingString,
+  InvalidPaymentRequest,
   RelayError,
   RelayTimeout,
   ResponseDecodeError,
@@ -24,6 +26,8 @@ import {
   NwcResponseSchema,
   PayInvoiceResultSchema,
   PaymentRecordSchema,
+  ReceiveCashuResultSchema,
+  PayCashuRequestResultSchema,
   TransactionSchema,
   type Bip321PayResult,
   type Bip321ReceiveResult,
@@ -38,10 +42,13 @@ import {
   type NwcInfo,
   type NwcNotification,
   type PayInvoiceResult,
+  type PayCashuRequestResult,
+  type ReceiveCashuResult,
   type PaymentRecord,
   type Transaction,
   type TlvRecord,
 } from "./schema.js";
+import { parseCashuToken, parsePaymentRequest } from "./cashu.js";
 
 export type NwcRequestOptions = {
   readonly timeoutSeconds?: number;
@@ -54,6 +61,8 @@ export type NwcRequestError =
   | RelayTimeout
   | WalletError
   | ResponseDecodeError;
+
+export type CashuRequestError = NwcRequestError | InvalidCashuToken | InvalidPaymentRequest;
 
 export type HoldInvoiceDetails = {
   readonly paymentHash: string;
@@ -120,6 +129,18 @@ export type ListTransactionsParams = {
   readonly offset?: number;
   readonly unpaid?: boolean;
   readonly type?: "incoming" | "outgoing";
+};
+
+export type ReceiveCashuParams = {
+  /** Cashu token string, e.g. a `cashuA...` / `cashuB...` serialized token. */
+  readonly token: string;
+};
+
+export type PayCashuRequestParams = {
+  /** NUT-18 payment request string, e.g. a `creqA...` encoded request. */
+  readonly paymentRequest: string;
+  /** Optional amount override; required when the request has no amount. */
+  readonly amount?: number;
 };
 
 const decodeResult = <A>(
@@ -696,6 +717,32 @@ export const getBalance = Effect.fn("Nwc.getBalance")(function* (
 ): Effect.fn.Return<GetBalanceResult, NwcRequestError, Relay> {
   const result = yield* requestRaw(info, "get_balance", {}, options);
   return yield* decodeResult(GetBalanceResultSchema, "get_balance", result);
+});
+
+export const receiveCashu = Effect.fn("Nwc.receiveCashu")(function* (
+  info: NwcInfo,
+  params: ReceiveCashuParams,
+  options: NwcRequestOptions = {},
+): Effect.fn.Return<ReceiveCashuResult, CashuRequestError, Relay> {
+  // Validate the token locally before sending the request.
+  yield* parseCashuToken(params.token);
+  const result = yield* requestRaw(info, "receive_cashu", { token: params.token }, options);
+  return yield* decodeResult(ReceiveCashuResultSchema, "receive_cashu", result);
+});
+
+export const payCashuRequest = Effect.fn("Nwc.payCashuRequest")(function* (
+  info: NwcInfo,
+  params: PayCashuRequestParams,
+  options: NwcRequestOptions = {},
+): Effect.fn.Return<PayCashuRequestResult, CashuRequestError, Relay> {
+  // Validate the payment request locally before sending the request.
+  yield* parsePaymentRequest(params.paymentRequest);
+  const requestParams = {
+    payment_request: params.paymentRequest,
+    ...(params.amount === undefined ? {} : { amount: params.amount }),
+  };
+  const result = yield* requestRaw(info, "pay_cashu_request", requestParams, options);
+  return yield* decodeResult(PayCashuRequestResultSchema, "pay_cashu_request", result);
 });
 
 export const listTransactions = Effect.fn("Nwc.listTransactions")(function* (
