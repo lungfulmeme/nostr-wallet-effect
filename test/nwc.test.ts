@@ -14,6 +14,7 @@ import {
   type RelayService,
   type RelaySubscribeRequest,
 } from "../src/index.js";
+import { creq, v3Token } from "./fixtures/cashu.js";
 
 const hex = (value: string): Uint8Array => new Uint8Array(Buffer.from(value, "hex"));
 
@@ -99,7 +100,8 @@ const walletInfoEvent = (walletPrivkey: string, walletPubkey: string, encryption
   Crypto.signEvent(
     {
       kind: 13194,
-      content: "get_info get_balance make_invoice lookup_invoice pay_invoice list_transactions",
+      content:
+        "get_info get_balance make_invoice lookup_invoice pay_invoice list_transactions receive_cashu pay_cashu_request",
       tags: encryptionTag === undefined ? [] : [["encryption", encryptionTag]],
       created_at: 1700000000,
       pubkey: walletPubkey,
@@ -1266,6 +1268,219 @@ describe("Nwc", () => {
         {},
         { amount: 50_000, description: "tip", metadata: { source: "app" } },
       ]);
+    }),
+  );
+
+  it.effect("receiveCashu forwards the token and decodes the result", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      let observedParams: Record<string, unknown> | undefined;
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            assert.strictEqual(body.method, "receive_cashu");
+            observedParams = body.params;
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "receive_cashu",
+              result: { amount: 10, mint_url: "https://8333.space:3338" },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+
+      const result = yield* Nwc.receiveCashu(info, { token: v3Token }).pipe(Effect.provide(layer));
+      assert.deepStrictEqual(observedParams, { token: v3Token });
+      assert.deepStrictEqual(result, { amount: 10, mint_url: "https://8333.space:3338" });
+    }),
+  );
+
+  it.effect("receiveCashu fails before any relay exchange when the token is malformed", () =>
+    Effect.gen(function* () {
+      const { info44: info } = yield* fixture;
+      let exchanged = false;
+      const layer = relayLayer({
+        exchange: () => {
+          exchanged = true;
+          return Effect.succeed([]);
+        },
+      });
+      const error = yield* Nwc.receiveCashu(info, { token: "not-a-token" }).pipe(
+        Effect.provide(layer),
+        Effect.flip,
+      );
+      assert.strictEqual(error._tag, "InvalidCashuToken");
+      assert.isFalse(exchanged);
+    }),
+  );
+
+  it.effect("payCashuRequest forwards the request and decodes a result without a token", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      let observedParams: Record<string, unknown> | undefined;
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            assert.strictEqual(body.method, "pay_cashu_request");
+            observedParams = body.params;
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "pay_cashu_request",
+              result: { amount: 5000 },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+
+      const result = yield* Nwc.payCashuRequest(info, { payment_request: creq }).pipe(
+        Effect.provide(layer),
+      );
+      assert.deepStrictEqual(observedParams, { payment_request: creq });
+      assert.deepStrictEqual(result, { amount: 5000 });
+    }),
+  );
+
+  it.effect("payCashuRequest forwards the amount override and returns a token", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      let observedParams: Record<string, unknown> | undefined;
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            observedParams = body.params;
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "pay_cashu_request",
+              result: { amount: 5000, token: "cashuAexample" },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+
+      const result = yield* Nwc.payCashuRequest(info, {
+        payment_request: creq,
+        amount: 5000,
+      }).pipe(Effect.provide(layer));
+      assert.deepStrictEqual(observedParams, { payment_request: creq, amount: 5000 });
+      assert.deepStrictEqual(result, { amount: 5000, token: "cashuAexample" });
+    }),
+  );
+
+  it.effect("payCashuRequest fails before any relay exchange when the request is malformed", () =>
+    Effect.gen(function* () {
+      const { info44: info } = yield* fixture;
+      let exchanged = false;
+      const layer = relayLayer({
+        exchange: () => {
+          exchanged = true;
+          return Effect.succeed([]);
+        },
+      });
+      const error = yield* Nwc.payCashuRequest(info, { payment_request: "nope" }).pipe(
+        Effect.provide(layer),
+        Effect.flip,
+      );
+      assert.strictEqual(error._tag, "InvalidPaymentRequest");
+      assert.isFalse(exchanged);
+    }),
+  );
+
+  it.effect("receiveCashu surfaces wallet errors as WalletError", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      let observedParams: Record<string, unknown> | undefined;
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            observedParams = body.params;
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "receive_cashu",
+              error: { code: "INVALID_TOKEN", message: "token rejected by mint" },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+
+      const error = yield* Nwc.receiveCashu(info, { token: v3Token }).pipe(
+        Effect.provide(layer),
+        Effect.flip,
+      );
+      assert.strictEqual(error._tag, "WalletError");
+      if (error._tag === "WalletError") {
+        assert.strictEqual(error.method, "receive_cashu");
+        assert.strictEqual(error.code, "INVALID_TOKEN");
+      }
+      assert.deepStrictEqual(observedParams, { token: v3Token });
+    }),
+  );
+
+  it.effect("payCashuRequest surfaces wallet errors as WalletError", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      let observedParams: Record<string, unknown> | undefined;
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const body = yield* requestBodyOf(walletPrivkey, event);
+            observedParams = body.params;
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "pay_cashu_request",
+              error: { code: "NO_COMPATIBLE_MINT", message: "no mint accepts the request" },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+
+      const error = yield* Nwc.payCashuRequest(info, { payment_request: creq }).pipe(
+        Effect.provide(layer),
+        Effect.flip,
+      );
+      assert.strictEqual(error._tag, "WalletError");
+      if (error._tag === "WalletError") {
+        assert.strictEqual(error.method, "pay_cashu_request");
+        assert.strictEqual(error.code, "NO_COMPATIBLE_MINT");
+      }
+      assert.deepStrictEqual(observedParams, { payment_request: creq });
+    }),
+  );
+
+  it.effect("getBalance decodes the extended CWC balance with per-mint breakdown", () =>
+    Effect.gen(function* () {
+      const { info44: info, walletPrivkey } = yield* fixture;
+      const layer = relayLayer({
+        exchange: (request) =>
+          Effect.gen(function* () {
+            const event = request.event;
+            if (event === undefined) return yield* Effect.die("missing event");
+            const responseEvent = yield* walletResponse(walletPrivkey, info.walletPubkey, event, {
+              result_type: "get_balance",
+              result: {
+                balance: 50000,
+                max_sendable: 30000,
+                mints: [{ mint_url: "https://mint.example.com", balance: 30000, unit: "msat" }],
+              },
+            });
+            return [responseEvent];
+          }).pipe(Effect.orDie),
+      });
+
+      const result = yield* Nwc.getBalance(info).pipe(Effect.provide(layer));
+      assert.deepStrictEqual(result, {
+        balance: 50000,
+        max_sendable: 30000,
+        mints: [{ mint_url: "https://mint.example.com", balance: 30000, unit: "msat" }],
+      });
     }),
   );
 });

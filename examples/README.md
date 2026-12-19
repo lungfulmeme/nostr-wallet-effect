@@ -9,6 +9,7 @@ Networked examples read `NWC_PAIRING_STRING` from the environment. Keep pairing 
 - [`payment-session.ts`](./payment-session.ts) — create an invoice through `Session`, stream state changes until a terminal state, and optionally cancel with `CANCEL_AFTER_SECONDS`.
 - [`hold-invoice.ts`](./hold-invoice.ts) — create a hold invoice, await `hold_invoice_accepted`, then settle with its preimage (or set `HOLD_INVOICE_ACTION=cancel`).
 - [`extensions.ts`](./extensions.ts) — inspect capabilities, check `get_budget`, create a BOLT12 offer, request a BIP-321 receive URI, and reconcile with `lookup_payment`.
+- [`cashu.ts`](./cashu.ts) — read the multi-mint balance, receive a Cashu token (`CASHU_TOKEN`), and pay a NUT-18 payment request (`CASHU_PAYMENT_REQUEST`).
 - [`injected-relay.ts`](./injected-relay.ts) — run the signing and publish pipeline offline against an injected `Relay` service for tests.
 
 ## Environment

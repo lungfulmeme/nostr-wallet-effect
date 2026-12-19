@@ -1,6 +1,6 @@
 # nostr-wallet-effect
 
-An Effect-native TypeScript library for [Nostr Wallet Connect (NIP-47)](https://github.com/nostr-protocol/nips/blob/master/47.md) and zaps, with [NIP-44](https://github.com/nostr-protocol/nips/blob/master/44.md) v2 encryption and NIP-04 fallback.
+An Effect-native TypeScript library for [Nostr Wallet Connect (NIP-47)](https://github.com/nostr-protocol/nips/blob/master/47.md) and zaps, with [NIP-44](https://github.com/nostr-protocol/nips/blob/master/44.md) v2 encryption and NIP-04 fallback. It also implements the Cashu Wallet Connect (CWC) extension: the `receive_cashu` and `pay_cashu_request` methods, a multi-mint `get_balance` breakdown, and local parsers for Cashu token and NUT-18 payment request strings.
 
 This is an Effect port of [supertestnet/nwcjs](https://github.com/supertestnet/nwcjs), the original vanilla JavaScript implementation. See the original project for that codebase; this repository contains only the Effect implementation in [`src/`](./src).
 
@@ -8,7 +8,7 @@ This is an Effect port of [supertestnet/nwcjs](https://github.com/supertestnet/n
 
 - **NIP-44 v2 by default with NIP-47 negotiation.** Connection info events (kind `13194`) are read for the `encryption` tag; `nip44_v2` is preferred and `nip04` is kept as a fallback for legacy wallets. Request events include the negotiated `["encryption", scheme]` tag.
 - **Verified responses before decryption.** Every NWC response must be kind `23195`, be authored by the paired wallet pubkey, carry the matching `e` (request id) and `p` (app pubkey) tags, have a recomputed event id, and pass Schnorr signature verification before any ciphertext is decrypted. The relay filter also constrains `authors` to the wallet. Notification events are verified the same way before decryption.
-- **NWC extensions and notifications.** Supports keysend (`pay_keysend`), hold invoices (`make_hold_invoice` / `settle_hold_invoice` / `cancel_hold_invoice`), payment lookup (`lookup_payment`), transaction history (`list_transactions`), BOLT12 offers (`make_offer`), connection budgets (`get_budget`), connection revocation (`logout`), BIP-321 payments and receive URIs (`pay` / `receive`), info-event capability discovery, and verified payment notification streams (`payment_received`, `payment_sent`, `hold_invoice_accepted`).
+- **NWC extensions and notifications.** Supports keysend (`pay_keysend`), hold invoices (`make_hold_invoice` / `settle_hold_invoice` / `cancel_hold_invoice`), payment lookup (`lookup_payment`), transaction history (`list_transactions`), BOLT12 offers (`make_offer`), connection budgets (`get_budget`), connection revocation (`logout`), BIP-321 payments and receive URIs (`pay` / `receive`), info-event capability discovery, verified payment notification streams (`payment_received`, `payment_sent`, `hold_invoice_accepted`), and Cashu ecash support (`receive_cashu`, `pay_cashu_request`, multi-mint `get_balance`).
 - **Persistent relay connections.** `Relay.layer` keeps one WebSocket per relay URL, correlates responses and subscriptions by subscription id, reconnects with exponential backoff, and automatically re-subscribes pending exchanges and notification streams without ever republishing a request event. Pending exchanges still honor their individual timeouts.
 - **Effect-native payment sessions.** The `Session` module exposes a schema-tagged payment state machine (`Idle`, `Ready`, `CreatingInvoice`, `AwaitingPayment`, `Settled`, `Expired`, `Canceled`, `Failed`) driven by a `SubscriptionRef` stream, with background invoice polling, an overall payment timeout, and cancellation by fiber interruption.
 - **Lazy, composable effects.** Every operation returns an `Effect` instead of starting work immediately. No method runs its own runtime or hides a `Promise` inside the library.
@@ -74,7 +74,7 @@ await Effect.runPromise(program);
 
 `Effect.runPromise` belongs at your application boundary (CLI entrypoint, event handler, framework integration). Library code should return `Effect` values so callers can compose, retry, time out, or trace them.
 
-More concrete flows live in [`examples/`](./examples/README.md): [notifications](./examples/notifications.ts), [payment sessions](./examples/payment-session.ts), [hold invoices](./examples/hold-invoice.ts), [extension methods](./examples/extensions.ts), and an [offline injected-relay example](./examples/injected-relay.ts).
+More concrete flows live in [`examples/`](./examples/README.md): [notifications](./examples/notifications.ts), [payment sessions](./examples/payment-session.ts), [hold invoices](./examples/hold-invoice.ts), [extension methods](./examples/extensions.ts), a [Cashu example](./examples/cashu.ts), and an [offline injected-relay example](./examples/injected-relay.ts).
 
 ## API
 
@@ -99,27 +99,29 @@ Every other NWC method resolves encryption the same way: `options.encryption`, t
 
 All request methods accept an optional last argument `{ timeoutSeconds?: number, encryption?: "nip44_v2" | "nip04" }` (timeout defaults to `3` seconds). The timeout applies to each relay exchange.
 
-| Function                                                       | NWC method            | Result                                       |
-| -------------------------------------------------------------- | --------------------- | -------------------------------------------- |
-| `Nwc.getInfo(info, options?)`                                  | `get_info`            | `GetInfoResult`                              |
-| `Nwc.getBalance(info, options?)`                               | `get_balance`         | `{ balance: number }` (msats)                |
-| `Nwc.makeInvoice(info, amountSats, description?, options?)`    | `make_invoice`        | `Transaction`                                |
-| `Nwc.makeHoldInvoice(info, amountSats, details, options?)`     | `make_hold_invoice`   | `Transaction`                                |
-| `Nwc.settleHoldInvoice(info, preimage, options?)`              | `settle_hold_invoice` | `Transaction`                                |
-| `Nwc.cancelHoldInvoice(info, paymentHash, options?)`           | `cancel_hold_invoice` | `Transaction`                                |
-| `Nwc.checkInvoice(info, invoice, options?)`                    | `lookup_invoice`      | `Transaction`                                |
-| `Nwc.didPaymentSucceed(info, invoice, options?)`               | `lookup_invoice`      | `preimage` or `false`                        |
-| `Nwc.payInvoice(info, invoice, amountMsats?, options?)`        | `pay_invoice`         | `{ preimage, fees_paid? }`                   |
-| `Nwc.tryToPayInvoice(info, invoice, amountMsats?, options?)`   | `pay_invoice`         | request event id                             |
-| `Nwc.payKeysend(info, amountSats, pubkey, details?, options?)` | `pay_keysend`         | `{ preimage, fees_paid? }`                   |
-| `Nwc.lookupPayment(info, params, options?)`                    | `lookup_payment`      | `PaymentRecord`                              |
-| `Nwc.listTransactions(info, params?, options?)`                | `list_transactions`   | `{ transactions, total_count? }`             |
-| `Nwc.makeOffer(info, params?, options?)`                       | `make_offer`          | `MakeOfferResult`                            |
-| `Nwc.getBudget(info, options?)`                                | `get_budget`          | `GetBudgetResult` (empty when unbudgeted)    |
-| `Nwc.logout(info, options?)`                                   | `logout`              | `void`                                       |
-| `Nwc.payBip321(info, params, options?)` (alias `pay`)          | `pay`                 | `Bip321PayResult`                            |
-| `Nwc.receiveBip321(info, params?, options?)` (alias `receive`) | `receive`             | `{ bip321, transaction_id? }`                |
-| `Nwc.notifications(info, options?)`                            | stream (23196/23197)  | `Stream<NwcNotification, RelayError, Relay>` |
+| Function                                                       | NWC method            | Result                                               |
+| -------------------------------------------------------------- | --------------------- | ---------------------------------------------------- |
+| `Nwc.getInfo(info, options?)`                                  | `get_info`            | `GetInfoResult`                                      |
+| `Nwc.getBalance(info, options?)`                               | `get_balance`         | `{ balance, max_sendable?, mints? }` (msats)         |
+| `Nwc.makeInvoice(info, amountSats, description?, options?)`    | `make_invoice`        | `Transaction`                                        |
+| `Nwc.makeHoldInvoice(info, amountSats, details, options?)`     | `make_hold_invoice`   | `Transaction`                                        |
+| `Nwc.settleHoldInvoice(info, preimage, options?)`              | `settle_hold_invoice` | `Transaction`                                        |
+| `Nwc.cancelHoldInvoice(info, paymentHash, options?)`           | `cancel_hold_invoice` | `Transaction`                                        |
+| `Nwc.checkInvoice(info, invoice, options?)`                    | `lookup_invoice`      | `Transaction`                                        |
+| `Nwc.didPaymentSucceed(info, invoice, options?)`               | `lookup_invoice`      | `preimage` or `false`                                |
+| `Nwc.payInvoice(info, invoice, amountMsats?, options?)`        | `pay_invoice`         | `{ preimage, fees_paid? }`                           |
+| `Nwc.tryToPayInvoice(info, invoice, amountMsats?, options?)`   | `pay_invoice`         | request event id                                     |
+| `Nwc.payKeysend(info, amountSats, pubkey, details?, options?)` | `pay_keysend`         | `{ preimage, fees_paid? }`                           |
+| `Nwc.lookupPayment(info, params, options?)`                    | `lookup_payment`      | `PaymentRecord`                                      |
+| `Nwc.listTransactions(info, params?, options?)`                | `list_transactions`   | `{ transactions, total_count? }`                     |
+| `Nwc.makeOffer(info, params?, options?)`                       | `make_offer`          | `MakeOfferResult`                                    |
+| `Nwc.getBudget(info, options?)`                                | `get_budget`          | `GetBudgetResult` (empty when unbudgeted)            |
+| `Nwc.logout(info, options?)`                                   | `logout`              | `void`                                               |
+| `Nwc.payBip321(info, params, options?)` (alias `pay`)          | `pay`                 | `Bip321PayResult`                                    |
+| `Nwc.receiveBip321(info, params?, options?)` (alias `receive`) | `receive`             | `{ bip321, transaction_id? }`                        |
+| `Nwc.receiveCashu(info, params, options?)`                     | `receive_cashu`       | `ReceiveCashuResult`                                 |
+| `Nwc.payCashuRequest(info, params, options?)`                  | `pay_cashu_request`   | `PayCashuRequestResult` (`token?` when no transport) |
+| `Nwc.notifications(info, options?)`                            | stream (23196/23197)  | `Stream<NwcNotification, RelayError, Relay>`         |
 
 `makeHodlInvoice`, `settleHodlInvoice`, and `cancelHodlInvoice` remain as aliases of the extension 03 `Hold` names for backwards compatibility.
 
@@ -136,6 +138,16 @@ All request methods accept an optional last argument `{ timeoutSeconds?: number,
 Every response is authenticated before decryption. The client checks the event kind, author pubkey, request/app tags, recomputed event id, and signature. A response with invalid metadata fails with `ResponseDecodeError`; a tampered id or invalid signature fails with `CryptoError` whose `operation` is `"verify"`.
 
 `listTransactions` accepts `{ from?, until?, limit?, offset?, unpaid?, type?: "incoming" | "outgoing" }`. Unlike the legacy library, falsy filters such as `offset: 0` and `unpaid: false` are forwarded when you pass them explicitly.
+
+### Cashu (ecash) methods
+
+Implements the Cashu Wallet Connect (CWC) extension on top of NIP-47. Wallet info events can advertise the `receive_cashu` and `pay_cashu_request` methods.
+
+`Nwc.receiveCashu(info, params, options?)` accepts `{ token }` and sends the `receive_cashu` request. The token is parsed locally first, so malformed tokens fail with `InvalidCashuToken` before any relay exchange. Supported token serializations (NUT-00): `cashuA` + base64url(JSON) (version A), `cashuB` + base64url(CBOR) (version B), and the `cashu:` URI form. The response is decoded as `ReceiveCashuResult` (`{ amount, mint_url }`).
+
+`Nwc.payCashuRequest(info, params, options?)` accepts `{ payment_request, amount? }` and sends the `pay_cashu_request` request. The payment request is parsed locally first, failing with `InvalidPaymentRequest` on malformed input. Supported request encodings (NUT-18): `creqA` + base64url(CBOR), with a base64url-encoded JSON payload also accepted. The response is decoded as `PayCashuRequestResult` (`{ amount, token? }`); the `token` field is present when the payment request has no transport and the token must be delivered out-of-band.
+
+`Nwc.getBalance` now decodes the CWC extended balance: `{ balance, max_sendable?, mints? }`, where `mints` is an array of `MintBalance` (`{ mint_url, balance, unit }`). Wallets that only return `{ balance }` keep working.
 
 ### Notifications
 
@@ -225,21 +237,27 @@ const status = yield* Zap.checkZapStatus(invoice, checkingId, relays?, options?)
   - On reconnect, active exchanges re-send their `REQ` subscriptions with the same subscription id. An exchange's request `EVENT` is published at most once for that exchange and is not republished after a reconnect.
   - Pending exchanges are not failed immediately on disconnect; they wait for reconnect or their own `timeoutSeconds`, then fail with `RelayTimeout`. `publish` waits for the connection to open and waits a short flush interval (default `500ms`) before resolving.
   - `Relay.makeLayer(options?)` accepts `createSocket` for tests plus reconnect timing and publish flush overrides. Closing the layer scope closes sockets, cancels reconnect timers, and fails pending operations with `RelayError`.
-- Schemas and types: `NwcInfoSchema`, `NwcEncryptionSchema`, `NwcResponseSchema`, `TransactionSchema`, `TlvRecordSchema`, `NwcNotificationSchema`, `PaymentRecordSchema`, `MakeOfferResultSchema`, `GetBudgetResultSchema`, `Bip321PayResultSchema`, `Bip321ReceiveResultSchema`, `NostrEventSchema`, `NostrFilterSchema`, `PaymentStateSchema`, and their derived types.
+- `Cashu`: local Cashu token and NUT-18 payment request parsers.
+  - `parseCashuToken(token)` parses `cashuA...` / `cashuB...` serialized tokens (NUT-00) into a normalized `ParsedCashuToken` (`{ mints: [{ mint, amount }], unit?, memo? }`).
+  - `parsePaymentRequest(request)` parses `creqA...` encoded requests (NUT-18 CBOR, JSON fallback) into a `PaymentRequest`.
+  - Malformed inputs fail with the tagged errors `InvalidCashuToken` / `InvalidPaymentRequest`.
+- Schemas and types: `NwcInfoSchema`, `NwcEncryptionSchema`, `NwcResponseSchema`, `TransactionSchema`, `TlvRecordSchema`, `NwcNotificationSchema`, `PaymentRecordSchema`, `MakeOfferResultSchema`, `GetBudgetResultSchema`, `Bip321PayResultSchema`, `Bip321ReceiveResultSchema`, `NostrEventSchema`, `NostrFilterSchema`, `PaymentStateSchema`, and their derived types. Cashu/NUT-18 schemas: `ReceiveCashuResultSchema`, `PayCashuRequestResultSchema`, `MintBalanceSchema`, `CashuTokenV3JsonSchema`, `CashuTokenV4Schema`, `ParsedCashuTokenSchema`, and `PaymentRequestSchema`.
 
 ## Errors
 
 All expected failures are `Schema.TaggedError` values, so `Effect.catchTag` can handle them individually:
 
-| Tag                    | Meaning                                                                                                                              |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `InvalidPairingString` | Pairing URI is malformed or missing `secret` / `relay`                                                                               |
-| `CryptoError`          | Key parsing, shared-key derivation, signing, event verification, NIP-04/NIP-44 encryption/decryption, or payload validation failed   |
-| `RelayError`           | WebSocket connection failed, closed, or sent an invalid event before a response                                                      |
-| `RelayTimeout`         | Relay did not send a matching event within the timeout                                                                               |
-| `WalletError`          | Wallet returned an NWC error object (`code`, `message`, `method`), including `UNSUPPORTED_ENCRYPTION`                                |
-| `ResponseDecodeError`  | Response metadata was untrusted, or the decrypted response was not valid JSON, failed its schema, or named a different `result_type` |
-| `LnurlError`           | LNURL endpoint, callback, or response was invalid                                                                                    |
+| Tag                     | Meaning                                                                                                                              |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `InvalidPairingString`  | Pairing URI is malformed or missing `secret` / `relay`                                                                               |
+| `InvalidCashuToken`     | A Cashu token string (or its payload) is malformed                                                                                   |
+| `InvalidPaymentRequest` | A NUT-18 payment request string (or its payload) is malformed                                                                        |
+| `CryptoError`           | Key parsing, shared-key derivation, signing, event verification, NIP-04/NIP-44 encryption/decryption, or payload validation failed   |
+| `RelayError`            | WebSocket connection failed, closed, or sent an invalid event before a response                                                      |
+| `RelayTimeout`          | Relay did not send a matching event within the timeout                                                                               |
+| `WalletError`           | Wallet returned an NWC error object (`code`, `message`, `method`), including `UNSUPPORTED_ENCRYPTION`                                |
+| `ResponseDecodeError`   | Response metadata was untrusted, or the decrypted response was not valid JSON, failed its schema, or named a different `result_type` |
+| `LnurlError`            | LNURL endpoint, callback, or response was invalid                                                                                    |
 
 ```ts
 const balance =
@@ -268,7 +286,7 @@ it.effect("getBalance decodes the wallet response", () =>
 );
 ```
 
-The test suite covers pairing parsing, the official NIP-44 v2 test vectors (conversation keys, message keys, short and long payloads, extended length-prefix boundary cases, and invalid payloads), NIP-44 message round trips, NIP-47 encryption negotiation and NIP-04 fallback, NIP-04 encryption, event signing/verification, response forgery/tampering rejection, NWC request/response round trips against a fake wallet relay, wallet errors, timeouts, response decoding failures, persistent relay socket reuse/reconnect/resubscribe behavior, payment session polling/cancellation/expiry/error states, pay_invoice, pay_keysend, hold invoice extension 03 methods, payment lookup, invoice listing, BOLT12 offers, connection budgets (including empty and zero), logout/revocation handling, BIP-321 pay and receive, capability discovery, verified notification streams (NIP-44 and NIP-04), subscription reconnect/resubscribe, LNURL zap requests, and zap receipts:
+The test suite covers the Cashu token and NUT-18 request parsers, `receive_cashu`, `pay_cashu_request`, and the extended `get_balance` breakdown, plus pairing parsing, the official NIP-44 v2 test vectors (conversation keys, message keys, short and long payloads, extended length-prefix boundary cases, and invalid payloads), NIP-44 message round trips, NIP-47 encryption negotiation and NIP-04 fallback, NIP-04 encryption, event signing/verification, response forgery/tampering rejection, NWC request/response round trips against a fake wallet relay, wallet errors, timeouts, response decoding failures, persistent relay socket reuse/reconnect/resubscribe behavior, payment session polling/cancellation/expiry/error states, pay_invoice, pay_keysend, hold invoice extension 03 methods, payment lookup, invoice listing, BOLT12 offers, connection budgets (including empty and zero), logout/revocation handling, BIP-321 pay and receive, capability discovery, verified notification streams (NIP-44 and NIP-04), subscription reconnect/resubscribe, LNURL zap requests, and zap receipts:
 
 ```sh
 pnpm check             # typecheck + oxlint --deny-warnings + oxfmt --check + vitest

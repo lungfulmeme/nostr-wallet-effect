@@ -7,6 +7,20 @@ export class InvalidPairingString extends Schema.TaggedError<InvalidPairingStrin
   },
 ) {}
 
+export class InvalidCashuToken extends Schema.TaggedError<InvalidCashuToken>()(
+  "InvalidCashuToken",
+  {
+    reason: Schema.String,
+  },
+) {}
+
+export class InvalidPaymentRequest extends Schema.TaggedError<InvalidPaymentRequest>()(
+  "InvalidPaymentRequest",
+  {
+    reason: Schema.String,
+  },
+) {}
+
 export class CryptoError extends Schema.TaggedError<CryptoError>()("CryptoError", {
   operation: Schema.Literals([
     "hex",
